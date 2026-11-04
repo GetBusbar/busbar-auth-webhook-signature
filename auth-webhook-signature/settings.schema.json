@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Webhook signature settings",
+  "description": "Settings parsed as Settings. signing_secret is the shared signing secret: a secret reference core bound to {\"$secret\": n} (resolved by open). Older settings that hold the secret itself are not this shape; open migrates them to it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "variant",
+    "signing_secret"
+  ],
+  "properties": {
+    "variant": {
+      "type": "string",
+      "enum": [
+        "twilio",
+        "standard-webhooks"
+      ]
+    },
+    "signing_secret": {
+      "description": "The shared signing secret (twilio: the account auth token; standard-webhooks: the whsec_ secret), as a bound reference. A literal secret in older settings is moved to a secret file by the open that finds it.",
+      "type": "object",
+      "required": [
+        "$secret"
+      ],
+      "properties": {
+        "$secret": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "x-busbar-integer-token": "unsigned"
+        }
+      },
+      "additionalProperties": false
+    },
+    "origin": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Twilio sender scheme://authority, without path, query, fragment, ASCII whitespace or controls. A bracketed host must be non-empty; an explicit port must be non-empty decimal digits."
+    },
+    "tolerance_secs": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "description": "Standard Webhooks only. Null or absent selects 300 seconds. Zero requires the timestamp to equal the receiver's current second. The plugin caps values above 43,199 seconds and logs a warning on open.",
+      "x-busbar-integer-token": "unsigned"
+    },
+    "subject": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "pattern": "^(?!vk_|user:|group:)",
+      "description": "Defaults to webhook-signature:<variant> when absent or null. An empty string and the prefixes core reserves (vk_, user:, group:) are refused; whitespace is retained."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "variant": {
+            "const": "twilio"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "origin"
+        ],
+        "properties": {
+          "origin": {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#\\[\\]\\x00-\\x20\\x7F]*@)?(?:\\[[^@/?#\\[\\]\\x00-\\x20\\x7F]+\\]|[^:@/?#\\[\\]\\x00-\\x20\\x7F]+)(?::[0-9]+)?(?![\\s\\S])"
+          },
+          "tolerance_secs": {
+            "type": "null"
+          },
+          "subject": {
+            "default": "webhook-signature:twilio"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "origin": {
+            "type": "null"
+          },
+          "tolerance_secs": {
+            "default": 300
+          },
+          "subject": {
+            "default": "webhook-signature:standard-webhooks"
+          }
+        }
+      }
+    }
+  ],
+  "x-busbar-settings-profile": "integer-token-v1"
+}

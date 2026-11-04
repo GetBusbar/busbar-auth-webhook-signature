@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-auth-webhook-signature"
+version = "1.6.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The webhook-signature auth mechanism: an inbound request authenticated by an HMAC keyed by a shared secret, as one auth-kind plugin on the MIN-3 SDK. Variant `twilio`: X-Twilio-Signature (HMAC-SHA1 over the URL and, per request, its form parameters or bodySHA256); variant `standard-webhooks`: webhook-signature (HMAC-SHA256 over id.timestamp.body)."
+
+[lib]
+# rlib only: the logic and its `PLUGIN` header. A build that LINKS this crate registers `PLUGIN` as its
+# `webhook-signature` row (no symbol is exported from here); the dropped-in cdylib is
+# `busbar-auth-webhook-signature-plugin` (same repo), which exports the same header as `busbar_plugin`.
+# This crate's own source stays `forbid(unsafe_code)`.
+crate-type = ["rlib"]
+
+# DEPENDENCY POLICY. A plugin's busbar dependency is busbar-plugin-sdk alone,
+# plus the third-party crates it needs to do its job: JSON settings, and base64 for the signature tags
+# and the Standard Webhooks key. The MACs and digests are the host's (`HostExt`), so no crypto crate;
+# the twilio form body is decoded by the crate's own strict pass. Every version is the workspace
+# table's (busbar's at the pin).
+[features]
+# Test-only (`[workspace.metadata.busbar] test-only-features`): the SDK host side the plugin crate's wire golden
+# recorder drives this image over. Never in a release build.
+golden = ["busbar-plugin-sdk/host"]
+
+[dependencies]
+busbar-plugin-sdk = { workspace = true }
+base64 = { workspace = true }
+# The settings document is read with sonic-rs (DEP-3), at boot only.
+sonic-rs = { workspace = true }
+
+[dev-dependencies]
+# The independent reference the form decoder is checked against: `form_urlencoded`'s parse, behind a
+# strict-escape and UTF-8 check that decodes with `percent-encoding` (the crate it is built on).
+form_urlencoded = { workspace = true }
+percent-encoding = { workspace = true }
+
+[lints]
+workspace = true
