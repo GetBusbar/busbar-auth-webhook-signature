@@ -11,7 +11,6 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_contract::abi::sdk::cred::Cred;
 use busbar_contract::abi::sdk::hmac::hmac_sha1;
-use std::cell::RefCell;
 use zeroize::Zeroizing;
 
 /// Per-thread reused working buffers of one signature judgment, so a request allocates none of them
@@ -284,26 +283,25 @@ pub(crate) fn twilio_form_verify(
             let start = pair.as_ptr().addr() - base;
             spans.push((start, start + pair.len()));
         }
-        let Some(tag) = Tag::decode(presented.trim_ascii()) else {
-            return Ok(false);
-        };
-        let pair_at = |span: &(usize, usize)| &body[span.0..span.1];
-        spans.sort_unstable_by(|a, b| form_pair_cmp(pair_at(a), pair_at(b)));
-        spans.dedup_by(|a, b| form_pair_cmp(pair_at(a), pair_at(b)).is_eq());
-        for span in spans.iter() {
-            let (name, value) = form_pair(pair_at(span));
-            signed.extend(form_bytes(name).flatten());
-            signed.extend(form_bytes(value).flatten());
-        }
-        let matched = twilio_tag_matches(
-            key,
-            tag.bytes(),
-            url.then(signed.as_slice()).parts(),
-            alternate_origin,
-        );
-        scratch.trim();
-        Ok(matched)
-    })
+        pairs.push(pair);
+    }
+    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
+        return Ok(false);
+    };
+    pairs.sort_unstable_by(|a, b| form_pair_cmp(a, b));
+    pairs.dedup_by(|a, b| form_pair_cmp(a, b).is_eq());
+    let mut signed = Vec::with_capacity(body.len());
+    for pair in pairs {
+        let (name, value) = form_pair(pair);
+        signed.extend(form_bytes(name).flatten());
+        signed.extend(form_bytes(value).flatten());
+    }
+    Ok(twilio_tag_matches(
+        key,
+        tag.bytes(),
+        url.then(&signed).parts(),
+        alternate_origin,
+    ))
 }
 
 /// One form pair's raw name and value: split at the first `=`; no `=` = an empty value.
@@ -424,18 +422,8 @@ pub(crate) fn standard_webhooks_expected(
     timestamp: &[u8],
     body: &[u8],
 ) -> Zeroizing<[u8; 32]> {
-    SCRATCH.with_borrow_mut(|scratch| {
-        scratch.reset();
-        let signed = &mut scratch.signed;
-        signed.extend_from_slice(id);
-        signed.push(b'.');
-        signed.extend_from_slice(timestamp);
-        signed.push(b'.');
-        signed.extend_from_slice(body);
-        let tag = busbar_contract::abi::sdk::hmac::hmac_sha256(key, signed.as_slice());
-        scratch.trim();
-        tag
-    })
+    let signed = standard_webhooks_signed(id, timestamp, body);
+    busbar_contract::abi::sdk::hmac::hmac_sha256(key, &signed)
 }
 
 /// Why a Standard Webhooks message did not verify.
