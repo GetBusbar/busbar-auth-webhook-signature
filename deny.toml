@@ -208,6 +208,7 @@ deny = [
 # explicit dependency-policy exceptions do not pre-authorize absent versions. Inherited core
 # duplicate semver lines emit only exact versions currently locked by this plugin.
 skip = [
+    { crate = "base64@0.23", reason = "pem 4 via rcgen (busbar-crypto-backend tls), as busbar core's deny.toml skips it; base64 0.22 comes from busbar-contract and serde-saphyr" },
     { crate = "block-buffer@0.10.4", reason = "busbar's own lock holds this duplicate" },
     { crate = "block-buffer@0.12.1", reason = "busbar's own lock holds this duplicate" },
     { crate = "cpufeatures@0.2.17", reason = "busbar's own lock holds this duplicate" },
@@ -233,4 +234,9 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/GetBusbar/busbar"]
+allow-git = [
+    "https://github.com/GetBusbar/busbar",
+    # busbar-contract's YAML patches (the root [patch.crates-io] rows), as busbar core's deny.toml allows them.
+    "https://github.com/MattJackson/serde-saphyr",
+    "https://github.com/MattJackson/granit-parser",
+]
