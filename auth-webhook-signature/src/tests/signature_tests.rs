@@ -642,3 +642,102 @@ fn red_a_twilio_form_body_over_the_pair_cap_is_refused_and_one_at_it_verifies() 
         Err(FormRefusal::TooManyPairs)
     );
 }
+
+/// A presented tag decoded onto the stack is exactly what the owned decode gave whenever the decoded
+/// value fits ([`TAG_CAP`] bytes, more than either tag), and is refused otherwise: a longer value can
+/// never equal a 20- or 32-byte tag, and a value that is not base64 never could.
+#[test]
+fn a_stack_decoded_tag_is_the_owned_decode_of_every_value_that_can_be_a_tag() {
+    let mut inputs: Vec<Vec<u8>> = Vec::new();
+    for len in 0..=80_usize {
+        let raw: Vec<u8> = (0..len).map(|i| (i * 37 + len) as u8).collect();
+        let b64 = STANDARD.encode(&raw);
+        inputs.push(b64.clone().into_bytes());
+        inputs.push(b64.trim_end_matches('=').as_bytes().to_vec());
+        inputs.push(format!("{b64}=").into_bytes());
+        inputs.push(format!(" {b64}").into_bytes());
+        inputs.push(format!("{b64}!").into_bytes());
+        if let Some(last) = b64.len().checked_sub(2) {
+            let mut flipped = b64.clone().into_bytes();
+            flipped[last] ^= 1;
+            inputs.push(flipped);
+        }
+    }
+    inputs.extend([
+        b"".to_vec(),
+        b"!!".to_vec(),
+        b"====".to_vec(),
+        b"AA==AA==".to_vec(),
+    ]);
+    for input in inputs {
+        let owned = STANDARD.decode(&input).ok();
+        let stacked = Tag::decode(&input).map(|t| t.bytes().to_vec());
+        match owned {
+            Some(v) if v.len() <= TAG_CAP => assert_eq!(stacked, Some(v), "{input:?}"),
+            _ => assert_eq!(stacked, None, "{input:?}"),
+        }
+    }
+}
+
+/// The URL fed to the HMAC as parts is the URL the earlier code assembled, with or without a query,
+/// and either spelling of the origin judges as the assembled URL did.
+#[test]
+fn twilio_url_parts_sign_the_assembled_url() {
+    let key = Cred::captured(Zeroizing::new(TOKEN.to_vec()));
+    let origin = b"https://mycompany.com";
+    let alternate = b"https://mycompany.com:443";
+    for (path, query) in [
+        (&b"/myapp.php"[..], Some(&b"foo=1&bar=2"[..])),
+        (b"/myapp.php", None),
+        (b"", Some(b"")),
+        (b"", None),
+        (b"/a?b", Some(b"c=%20d")),
+    ] {
+        let assemble = |origin: &[u8]| {
+            let mut url = origin.to_vec();
+            url.extend_from_slice(path);
+            if let Some(q) = query {
+                url.push(b'?');
+                url.extend_from_slice(q);
+            }
+            url
+        };
+        let mut parts = SignedParts::url(origin, path, query);
+        assert_eq!(parts.parts().concat(), assemble(origin));
+        for signed_origin in [&origin[..], &alternate[..]] {
+            let sig = twilio_sign(TOKEN, &assemble(signed_origin), &[]);
+            for alt in [None, Some(&alternate[..])] {
+                assert_eq!(
+                    twilio_verify_url(&key, parts, alt, sig.as_bytes()),
+                    twilio_verify_either_cred(
+                        &key,
+                        &assemble(origin),
+                        alt.map(&assemble).as_deref(),
+                        &[],
+                        sig.as_bytes()
+                    ),
+                    "{path:?} {query:?} {alt:?}"
+                );
+            }
+            let form = b"Digits=1234&To=%2B18005551212";
+            let params = form_params(form).expect("a form body");
+            let sig = twilio_sign(TOKEN, &assemble(signed_origin), &params);
+            assert_eq!(
+                twilio_form_verify(&key, parts, Some(alternate), form, sig.as_bytes()),
+                Ok(true)
+            );
+        }
+    }
+}
+
+/// The plain digest `bodySHA256` is now checked with is the wiped SHA-256 it replaced.
+#[test]
+fn the_body_digest_is_the_wiped_sha256() {
+    for len in [0, 1, 55, 56, 63, 64, 65, 119, 120, 128, 1000] {
+        let body: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        assert_eq!(
+            busbar_contract::abi::sdk::digest::sha256(&body),
+            *busbar_contract::abi::sdk::hmac::sha256(&[&body])
+        );
+    }
+}

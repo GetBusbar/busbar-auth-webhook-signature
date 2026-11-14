@@ -10,7 +10,7 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_contract::abi::sdk::cred::Cred;
-use busbar_contract::abi::sdk::hmac::{hmac_sha1, sha256};
+use busbar_contract::abi::sdk::hmac::hmac_sha1;
 use zeroize::Zeroizing;
 
 /// `origin` (`scheme://authority`) with its scheme's default port added when it has none, or
@@ -43,6 +43,7 @@ pub(crate) fn origin_with_default_port_toggled(origin: &str) -> Option<String> {
 /// The parameters in the order a `twilio` signature signs them, as Twilio's reference validators
 /// build it: the DISTINCT names sorted, and under each name its DISTINCT values sorted (a repeated
 /// identical `name=value` pair is signed once).
+#[cfg(test)]
 fn twilio_pairs(params: &[(Vec<u8>, Vec<u8>)]) -> Vec<(&[u8], &[u8])> {
     let mut pairs: Vec<(&[u8], &[u8])> = params
         .iter()
@@ -53,6 +54,7 @@ fn twilio_pairs(params: &[(Vec<u8>, Vec<u8>)]) -> Vec<(&[u8], &[u8])> {
     pairs
 }
 
+#[cfg(test)]
 fn twilio_parts<'a>(url: &'a [u8], params: &'a [(Vec<u8>, Vec<u8>)]) -> Vec<&'a [u8]> {
     let pairs = twilio_pairs(params);
     let mut parts = Vec::with_capacity(1 + pairs.len() * 2);
@@ -64,8 +66,53 @@ fn twilio_parts<'a>(url: &'a [u8], params: &'a [(Vec<u8>, Vec<u8>)]) -> Vec<&'a 
     parts
 }
 
+/// The most parts a `twilio` signed string is fed to the HMAC in: the origin, the path, `?` and
+/// the query, then the decoded form parameters as one part.
+const MAX_SIGNED_PARTS: usize = 5;
+
+/// A `twilio` signed string as the borrowed parts whose concatenation it is: `origin`, the received
+/// path, `?query` when the request had one, and (for a form POST) the decoded parameters. The URL is
+/// never assembled: the HMAC is fed the parts, and the other accepted URL spelling only swaps the
+/// first part (the origin).
+#[derive(Clone, Copy)]
+pub(crate) struct SignedParts<'a> {
+    parts: [&'a [u8]; MAX_SIGNED_PARTS],
+    len: usize,
+}
+
+impl<'a> SignedParts<'a> {
+    /// The URL the sender requested: `origin`, the received path, and `?query` when the request had
+    /// one.
+    #[must_use]
+    pub(crate) fn url(origin: &'a [u8], path: &'a [u8], query: Option<&'a [u8]>) -> Self {
+        match query {
+            Some(q) => SignedParts {
+                parts: [origin, path, b"?", q, b""],
+                len: 4,
+            },
+            None => SignedParts {
+                parts: [origin, path, b"", b"", b""],
+                len: 2,
+            },
+        }
+    }
+
+    /// The signed string's parts, in order.
+    fn parts(&mut self) -> &mut [&'a [u8]] {
+        &mut self.parts[..self.len]
+    }
+
+    /// These parts followed by `last`: a URL's parts never fill every slot.
+    fn then(mut self, last: &'a [u8]) -> Self {
+        self.parts[self.len] = last;
+        self.len += 1;
+        self
+    }
+}
+
 /// Judge both accepted URL spellings with one decode and one parameter ordering. Both MACs are
 /// compared when an alternate exists, regardless of which one matches.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn twilio_verify_either_cred(
     key: &Cred,
@@ -74,34 +121,84 @@ pub(crate) fn twilio_verify_either_cred(
     params: &[(Vec<u8>, Vec<u8>)],
     presented: &[u8],
 ) -> bool {
-    let Some(tag) = twilio_tag(presented) else {
+    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
         return false;
     };
-    twilio_tag_matches(key, &tag, twilio_parts(url, params), alternate)
+    twilio_tag_matches(key, tag.bytes(), &mut twilio_parts(url, params), alternate)
 }
 
-/// The presented `twilio` tag, base64-decoded; `None` = not base64 (so not the signature).
-fn twilio_tag(presented: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    STANDARD
-        .decode(presented.trim_ascii())
-        .ok()
-        .map(Zeroizing::new)
+/// [`twilio_verify_either_cred`] for a request with no signed parameters (a GET or HEAD, or a POST
+/// whose URL binds the body by `bodySHA256`): `url` is the requested URL, and `alternate_origin` the
+/// other accepted spelling of its origin. Both MACs are compared when an alternate exists.
+#[must_use]
+pub(crate) fn twilio_verify_url<'a>(
+    key: &Cred,
+    mut url: SignedParts<'a>,
+    alternate_origin: Option<&'a [u8]>,
+    presented: &[u8],
+) -> bool {
+    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
+        return false;
+    };
+    twilio_tag_matches(key, tag.bytes(), url.parts(), alternate_origin)
 }
 
-/// Whether `tag` is the HMAC-SHA1 of `parts` under `key`, or of `parts` with its first part (the
-/// URL) replaced by `alternate`. Both MACs are compared when an alternate exists.
+/// The longest decoded tag a presented signature is judged as: the HMAC-SHA1 (20 bytes) and
+/// HMAC-SHA256 (32 bytes) tags both fit, so a longer decoded value can never equal the expected tag,
+/// and is not the signature, exactly as a value that is not base64 is not.
+const TAG_CAP: usize = 64;
+
+/// A presented tag, base64-decoded into a stack buffer; what the decode wrote is wiped on drop.
+pub(crate) struct Tag {
+    buf: [u8; TAG_CAP],
+    len: usize,
+}
+
+impl Tag {
+    /// `b64` decoded; `None` = not base64, or longer than any tag (so not the signature).
+    fn decode(b64: &[u8]) -> Option<Self> {
+        let mut tag = Tag {
+            buf: [0; TAG_CAP],
+            len: 0,
+        };
+        match STANDARD.decode_slice(b64, &mut tag.buf) {
+            Ok(len) => {
+                tag.len = len;
+                Some(tag)
+            }
+            Err(_) => {
+                // A refused decode may have written a prefix before it stopped.
+                tag.len = TAG_CAP;
+                None
+            }
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.buf[..self.len]);
+    }
+}
+
+/// Whether `tag` is the HMAC-SHA1 of `parts` under `key`, or of `parts` with its first part
+/// replaced by `alternate`. Both MACs are compared when an alternate exists.
 #[must_use]
 fn twilio_tag_matches<'a>(
     key: &Cred,
     tag: &[u8],
-    mut parts: Vec<&'a [u8]>,
+    parts: &mut [&'a [u8]],
     alternate: Option<&'a [u8]>,
 ) -> bool {
-    let expected = hmac_sha1(key, &parts);
+    let expected = hmac_sha1(key, parts);
     let mut matched = busbar_contract::constant_time_eq(&expected[..], tag);
     if let Some(alternate) = alternate {
         parts[0] = alternate;
-        let expected = hmac_sha1(key, &parts);
+        let expected = hmac_sha1(key, parts);
         matched |= busbar_contract::constant_time_eq(&expected[..], tag);
     }
     matched
@@ -128,10 +225,29 @@ pub enum FormRefusal {
 /// allocated; under the cap the judgment costs one borrowed slice per pair and one decoded copy of
 /// the parameters. `Err` = refused before the signature is judged (a malformed escape: `%` not
 /// followed by two hex digits, or too many pairs).
+#[cfg(test)]
 pub(crate) fn twilio_form_verify_either_cred(
     key: &Cred,
     url: &[u8],
     alternate: Option<&[u8]>,
+    body: &[u8],
+    presented: &[u8],
+) -> Result<bool, FormRefusal> {
+    twilio_form_verify(
+        key,
+        SignedParts::url(url, b"", None),
+        alternate,
+        body,
+        presented,
+    )
+}
+
+/// [`twilio_form_verify_either_cred`] over the requested URL's parts (see [`SignedParts`]) and the
+/// other accepted spelling of its origin.
+pub(crate) fn twilio_form_verify(
+    key: &Cred,
+    url: SignedParts<'_>,
+    alternate_origin: Option<&[u8]>,
     body: &[u8],
     presented: &[u8],
 ) -> Result<bool, FormRefusal> {
@@ -155,7 +271,7 @@ pub(crate) fn twilio_form_verify_either_cred(
         }
         pairs.push(pair);
     }
-    let Some(tag) = twilio_tag(presented) else {
+    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
         return Ok(false);
     };
     pairs.sort_unstable_by(|a, b| form_pair_cmp(a, b));
@@ -168,9 +284,9 @@ pub(crate) fn twilio_form_verify_either_cred(
     }
     Ok(twilio_tag_matches(
         key,
-        &tag,
-        vec![url, &signed[..]],
-        alternate,
+        tag.bytes(),
+        url.then(&signed).parts(),
+        alternate_origin,
     ))
 }
 
@@ -254,7 +370,9 @@ pub fn query_param<'q>(query: &'q [u8], name: &[u8]) -> Option<&'q [u8]> {
 /// over the URL that carries it.
 #[must_use]
 pub fn body_sha256_matches(body: &[u8], expected_hex: &[u8]) -> bool {
-    let digest = sha256(&[body]);
+    // The plain digest, not the wiped one: neither the body nor its digest is secret, so the
+    // wiped helper's copy of the body (and its per-byte wipe) buys nothing here.
+    let digest = busbar_contract::abi::sdk::digest::sha256(body);
     let hex = |n: u8| b"0123456789abcdef"[usize::from(n)];
     expected_hex.len() == 64
         && digest
@@ -292,14 +410,15 @@ fn standard_webhooks_signed(id: &[u8], timestamp: &[u8], body: &[u8]) -> Vec<u8>
 
 /// The expected HMAC-SHA256 tag of one message under `key` (the decoded secret), in a buffer that is
 /// wiped on drop: the contract SDK's wiped HMAC, not `ring::hmac::Key`, whose key schedule is freed
-/// unwiped.
+/// unwiped. The signed message is the request's own id, timestamp and body, none of it auth
+/// material, so its contiguous copy is not wiped (as the decoded `twilio` form copy is not).
 pub(crate) fn standard_webhooks_expected(
     key: &[u8],
     id: &[u8],
     timestamp: &[u8],
     body: &[u8],
 ) -> Zeroizing<[u8; 32]> {
-    let signed = Zeroizing::new(standard_webhooks_signed(id, timestamp, body));
+    let signed = standard_webhooks_signed(id, timestamp, body);
     busbar_contract::abi::sdk::hmac::hmac_sha256(key, &signed)
 }
 
@@ -345,8 +464,8 @@ pub fn standard_webhooks_verify(
         .trim_ascii()
         .split(|b| *b == b' ')
         .filter_map(|entry| entry.strip_prefix(b"v1,"))
-        .filter_map(|b64| STANDARD.decode(b64).ok().map(Zeroizing::new))
-        .any(|tag| busbar_contract::constant_time_eq(&tag[..], &expected[..]));
+        .filter_map(Tag::decode)
+        .any(|tag| busbar_contract::constant_time_eq(tag.bytes(), &expected[..]));
     if matched {
         Ok(ts)
     } else {
