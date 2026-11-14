@@ -78,18 +78,13 @@ pub(crate) fn twilio_verify_cred(
 }
 
 /// An `application/x-www-form-urlencoded` body as Twilio signs it: each `name=value` pair
-/// percent-decoded (`+` is a space). `None` = not a form body (a malformed escape).
+/// percent-decoded (`+` is a space), in body order. `None` = not a form body (a malformed escape,
+/// or not UTF-8).
 #[must_use]
 pub(crate) fn form_params(body: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-    body.split(|b| *b == b'&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let (name, value) = form_pair(pair);
-            Some((form_decode(name)?, form_decode(value)?))
-        })
-        .collect()
-}
-
-fn form_decode(s: &[u8]) -> Option<Vec<u8>> {
-    form_bytes(s).collect()
+    form_body_is_text(body).then(|| {
+        form_urlencoded::parse(body)
+            .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
+            .collect()
+    })
 }

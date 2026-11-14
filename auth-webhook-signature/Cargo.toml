@@ -23,6 +23,10 @@ busbar-contract = { workspace = true }
 base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The twilio form body is decoded by `form_urlencoded`; its strict-escape and UTF-8 check decodes
+# with `percent-encoding` (the crate form_urlencoded is built on).
+form_urlencoded = { workspace = true }
+percent-encoding = { workspace = true }
 # The signing key is wiped on drop (BUSBAR-1.6.0.md THE DESIGN §6: "auth material is zeroised").
 zeroize = { workspace = true }
 # Every reject is logged at info (module = "webhook-signature"), never silent; no credential in a line.

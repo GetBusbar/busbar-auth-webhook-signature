@@ -11,6 +11,8 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_contract::abi::sdk::cred::Cred;
 use busbar_contract::abi::sdk::hmac::hmac_sha1;
+use percent_encoding::percent_decode;
+use std::borrow::Cow;
 use zeroize::Zeroizing;
 
 /// Per-thread reused working buffers of one signature judgment, so a request allocates none of them
@@ -221,18 +223,16 @@ pub const MAX_FORM_PAIRS: usize = 1024;
 /// Why a `twilio` form body was refused before its signature could be judged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormRefusal {
-    /// Not a form body: a malformed escape (`%` not followed by two hex digits).
+    /// Not a form body Twilio sent: a malformed escape (`%` not followed by two hex digits), or
+    /// decoded bytes that are not UTF-8.
     Malformed,
     /// More than [`MAX_FORM_PAIRS`] non-empty pairs.
     TooManyPairs,
 }
 
-/// [`twilio_verify_either_cred`] over a form `body`'s parameters, with the pair order of
-/// [`twilio_pairs`] over the percent-decoded (`+` is a space) pairs, but without owned buffers per pair: the body's
-/// pairs are counted first, and one over [`MAX_FORM_PAIRS`] is refused before anything is
-/// allocated; under the cap the judgment costs one borrowed slice per pair and one decoded copy of
-/// the parameters. `Err` = refused before the signature is judged (a malformed escape: `%` not
-/// followed by two hex digits, or too many pairs).
+/// [`twilio_verify_either_cred`] over a form `body`'s parameters ([`twilio_form_pairs`]): the body's
+/// pairs are counted first, and one over [`MAX_FORM_PAIRS`] is refused before anything is decoded.
+/// `Err` = refused before the signature is judged (see [`FormRefusal`]).
 #[cfg(test)]
 pub(crate) fn twilio_form_verify_either_cred(
     key: &Cred,
@@ -259,42 +259,14 @@ pub(crate) fn twilio_form_verify(
     body: &[u8],
     presented: &[u8],
 ) -> Result<bool, FormRefusal> {
-    let non_empty = |pair: &&[u8]| !pair.is_empty();
-    let count = body
-        .split(|b| *b == b'&')
-        .filter(non_empty)
-        .take(MAX_FORM_PAIRS + 1)
-        .count();
-    if count > MAX_FORM_PAIRS {
-        return Err(FormRefusal::TooManyPairs);
-    }
-    SCRATCH.with_borrow_mut(|scratch| {
-        scratch.reset();
-        let Scratch { signed, spans } = &mut *scratch;
-        let base = body.as_ptr().addr();
-        for pair in body.split(|b| *b == b'&').filter(non_empty) {
-            let (name, value) = form_pair(pair);
-            if !form_bytes(name)
-                .chain(form_bytes(value))
-                .all(|b| b.is_some())
-            {
-                return Err(FormRefusal::Malformed);
-            }
-            let start = pair.as_ptr().addr() - base;
-            spans.push((start, start + pair.len()));
-        }
-        pairs.push(pair);
-    }
+    let pairs = twilio_form_pairs(body)?;
     let Some(tag) = Tag::decode(presented.trim_ascii()) else {
         return Ok(false);
     };
-    pairs.sort_unstable_by(|a, b| form_pair_cmp(a, b));
-    pairs.dedup_by(|a, b| form_pair_cmp(a, b).is_eq());
     let mut signed = Vec::with_capacity(body.len());
-    for pair in pairs {
-        let (name, value) = form_pair(pair);
-        signed.extend(form_bytes(name).flatten());
-        signed.extend(form_bytes(value).flatten());
+    for (name, value) in &pairs {
+        signed.extend_from_slice(name.as_bytes());
+        signed.extend_from_slice(value.as_bytes());
     }
     Ok(twilio_tag_matches(
         key,
@@ -304,70 +276,42 @@ pub(crate) fn twilio_form_verify(
     ))
 }
 
-/// One form pair's raw name and value: split at the first `=`; no `=` = an empty value.
-fn form_pair(pair: &[u8]) -> (&[u8], &[u8]) {
-    match pair.iter().position(|b| *b == b'=') {
-        Some(at) => (&pair[..at], &pair[at + 1..]),
-        None => (pair, &b""[..]),
+/// A `twilio` form `body`'s parameters, decoded by `form_urlencoded` (`+` is a space) in the order
+/// [`twilio_pairs`] signs them: sorted by name then value, a repeated identical pair once. Refused
+/// before anything is decoded: more than [`MAX_FORM_PAIRS`] non-empty pairs, a `%` not followed by
+/// two hex digits, or decoded bytes that are not UTF-8 (Twilio signs text; a lossy decode would let
+/// two different bodies share one signature).
+pub(crate) fn twilio_form_pairs(
+    body: &[u8],
+) -> Result<Vec<(Cow<'_, str>, Cow<'_, str>)>, FormRefusal> {
+    let count = body
+        .split(|b| *b == b'&')
+        .filter(|pair| !pair.is_empty())
+        .take(MAX_FORM_PAIRS + 1)
+        .count();
+    if count > MAX_FORM_PAIRS {
+        return Err(FormRefusal::TooManyPairs);
     }
+    if !form_body_is_text(body) {
+        return Err(FormRefusal::Malformed);
+    }
+    let mut pairs: Vec<(Cow<'_, str>, Cow<'_, str>)> = form_urlencoded::parse(body).collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    Ok(pairs)
 }
 
-/// Two raw form pairs in the order [`twilio_pairs`] sorts their decoded forms: by name, then value.
-/// Read lazily, so a comparison costs the pairs' common decoded prefix, as comparing the decoded
-/// pairs does, not a scan of each whole name for its `=`.
-fn form_pair_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    form_pair_key(a).cmp(form_pair_key(b))
-}
-
-/// One raw (already validated) form pair as the sequence its decoded `(name, value)` sorts by:
-/// each decoded name byte as `1 + byte`, then `0` for the end of the name (whether or not the pair
-/// has an `=`), then each decoded value byte as `1 + byte`. Two keys compare as the two decoded
-/// `(name, value)` tuples do.
-fn form_pair_key(pair: &[u8]) -> impl Iterator<Item = u16> + '_ {
-    let mut i = 0;
-    let mut in_name = true;
-    std::iter::from_fn(move || {
-        if in_name && pair.get(i).is_none_or(|b| *b == b'=') {
-            in_name = false;
-            i += 1;
-            return Some(0);
-        }
-        let b = *pair.get(i)?;
-        i += 1;
-        let byte = match b {
-            b'+' => b' ',
-            b'%' => {
-                let byte = hex_byte(pair.get(i..i + 2)?)?;
-                i += 2;
-                byte
-            }
-            b => b,
-        };
-        Some(1 + u16::from(byte))
-    })
-}
-
-/// The byte a `%XY` escape's two hex digits name; `None` = not two hex digits.
-fn hex_byte(hex: &[u8]) -> Option<u8> {
-    let hi = char::from(hex[0]).to_digit(16)?;
-    let lo = char::from(hex[1]).to_digit(16)?;
-    u8::try_from(hi * 16 + lo).ok()
-}
-
-/// One form component decoded a byte at a time (`+` is a space, `%XY` one byte); a `None` item is
-/// a malformed escape, and nothing follows it.
-fn form_bytes(s: &[u8]) -> impl Iterator<Item = Option<u8>> + '_ {
-    let mut i = 0;
-    std::iter::from_fn(move || {
-        let b = *s.get(i)?;
-        i += 1;
-        if b != b'%' {
-            return Some(Some(if b == b'+' { b' ' } else { b }));
-        }
-        let escape = s.get(i..i + 2).and_then(hex_byte);
-        i = if escape.is_some() { i + 2 } else { s.len() };
-        Some(escape)
-    })
+/// Whether a form `body` is text Twilio could have sent: every `%` opens two hex digits (a stray
+/// `%` is not decoded leniently), and the decoded bytes are UTF-8. A valid escape never spans `&`
+/// or `=`, and a UTF-8 sequence is never split by one, so the whole body answers for every pair.
+pub(crate) fn form_body_is_text(body: &[u8]) -> bool {
+    let strict = body.iter().enumerate().all(|(at, b)| {
+        *b != b'%'
+            || body
+                .get(at + 1..at + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    });
+    strict && percent_decode(body).decode_utf8().is_ok()
 }
 
 /// The value of query parameter `name` in `query` (raw, not decoded); `None` = absent.

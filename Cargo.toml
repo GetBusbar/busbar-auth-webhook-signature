@@ -133,6 +133,7 @@ zeroize = "1"
 "tikv-jemalloc-ctl" = "0.6"
 # busbar fleet/deps.toml [plugin-deps], at 767e236d8b98e04805366b11dac31446d7723dba
 fallible-iterator = "0.2"
+form_urlencoded = "1"
 httparse = { version = "1", default-features = false }
 ldap3 = { version = "0.12", default-features = false, features = ["sync"] }
 mysql = { version = "28", default-features = false, features = ["minimal-rust"] }
