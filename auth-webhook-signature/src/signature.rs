@@ -259,27 +259,33 @@ pub(crate) fn twilio_form_verify(
     let Some(tag) = Tag::decode(presented.trim_ascii()) else {
         return Ok(false);
     };
-    let mut signed = Vec::with_capacity(body.len());
-    for (name, value) in &pairs {
-        signed.extend_from_slice(name.as_bytes());
-        signed.extend_from_slice(value.as_bytes());
-    }
-    Ok(twilio_tag_matches(
-        key,
-        tag.bytes(),
-        url.then(&signed).parts(),
-        alternate_origin,
-    ))
+    Ok(SCRATCH.with_borrow_mut(|scratch| {
+        scratch.reset();
+        let signed = &mut scratch.signed;
+        for (name, value) in &pairs {
+            signed.extend_from_slice(name.as_bytes());
+            signed.extend_from_slice(value.as_bytes());
+        }
+        let matched = twilio_tag_matches(
+            key,
+            tag.bytes(),
+            url.then(signed.as_slice()).parts(),
+            alternate_origin,
+        );
+        scratch.trim();
+        matched
+    }))
 }
+
+/// One decoded form parameter: its name and its value.
+type FormPair<'a> = (Cow<'a, str>, Cow<'a, str>);
 
 /// A `twilio` form `body`'s parameters, decoded by `form_urlencoded` (`+` is a space) in the order
 /// [`twilio_pairs`] signs them: sorted by name then value, a repeated identical pair once. Refused
 /// before anything is decoded: more than [`MAX_FORM_PAIRS`] non-empty pairs, a `%` not followed by
 /// two hex digits, or decoded bytes that are not UTF-8 (Twilio signs text; a lossy decode would let
 /// two different bodies share one signature).
-pub(crate) fn twilio_form_pairs(
-    body: &[u8],
-) -> Result<Vec<(Cow<'_, str>, Cow<'_, str>)>, FormRefusal> {
+pub(crate) fn twilio_form_pairs(body: &[u8]) -> Result<Vec<FormPair<'_>>, FormRefusal> {
     let count = body
         .split(|b| *b == b'&')
         .filter(|pair| !pair.is_empty())
@@ -291,10 +297,14 @@ pub(crate) fn twilio_form_pairs(
     if !form_body_is_text(body) {
         return Err(FormRefusal::Malformed);
     }
-    // An ordered set keeps the pairs in key order, equal pairs collapsed, as they arrive.
-    let pairs: std::collections::BTreeSet<(Cow<'_, str>, Cow<'_, str>)> =
-        form_urlencoded::parse(body).collect();
-    Ok(pairs.into_iter().collect())
+    // The pairs are kept in key order, equal pairs collapsed, as they arrive.
+    let mut pairs: Vec<FormPair<'_>> = Vec::with_capacity(count);
+    for pair in form_urlencoded::parse(body) {
+        if let Err(at) = pairs.binary_search(&pair) {
+            pairs.insert(at, pair);
+        }
+    }
+    Ok(pairs)
 }
 
 /// Whether a form `body` is text Twilio could have sent: every `%` opens two hex digits (a stray

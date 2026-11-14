@@ -81,6 +81,11 @@ fn peak_judging(pair: &[u8], times: usize, reason: &'static str) -> (usize, usiz
     assert_eq!(verdict, Verdict::reject(reason));
     (extra, body.len())
 }
+/// The compiled-in entry names the macro door beside the door the dropped-in image exports.
+#[test]
+fn the_compiled_in_entry_names_the_macro_door() {
+    let _ = &implementation::compiled_in::door::MACRO_DOOR;
+}
 
 /// Many tiny pairs (`a&a&...`) are refused for their count before any per-pair index is built:
 /// judging them allocates less than one copy of the body. Before the cap, the index of borrowed
