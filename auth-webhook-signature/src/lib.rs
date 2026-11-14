@@ -9,7 +9,25 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod signature;
+
+mod config;
 
 use busbar_contract::abi::auth::{AuthPoints, AuthTail};
 use busbar_contract::abi::mechanism::call::AbiStr;
@@ -359,7 +377,7 @@ impl Keyed {
         let alt_origin = settings
             .origin
             .as_deref()
-            .and_then(signature::origin_with_default_port_toggled);
+            .and_then(config::origin_with_default_port_toggled);
         Ok(Keyed {
             settings,
             key,
@@ -646,6 +664,22 @@ busbar_contract::auth_verify_door!(WebhookSignature, STATEMENT);
 /// THE COMPILED-IN ENTRY a composition root's `auths` row names: the door at
 /// `compiled_in::door::door`, the same [`door`] the dropped-in build exports (compiled-in =
 /// dropped-in), as every sibling auth plugin states it.
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub mod compiled_in {
     /// The door and its `MACRO_DOOR` (the `plugin_door!` door a linked table names).
     pub mod door {
