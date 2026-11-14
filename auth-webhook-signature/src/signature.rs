@@ -291,10 +291,10 @@ pub(crate) fn twilio_form_pairs(
     if !form_body_is_text(body) {
         return Err(FormRefusal::Malformed);
     }
-    let mut pairs: Vec<(Cow<'_, str>, Cow<'_, str>)> = form_urlencoded::parse(body).collect();
-    pairs.sort();
-    pairs.dedup();
-    Ok(pairs)
+    // An ordered set keeps the pairs in key order, equal pairs collapsed, as they arrive.
+    let pairs: std::collections::BTreeSet<(Cow<'_, str>, Cow<'_, str>)> =
+        form_urlencoded::parse(body).collect();
+    Ok(pairs.into_iter().collect())
 }
 
 /// Whether a form `body` is text Twilio could have sent: every `%` opens two hex digits (a stray
