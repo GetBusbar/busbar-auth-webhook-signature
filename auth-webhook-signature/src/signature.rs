@@ -12,7 +12,6 @@ use base64::Engine as _;
 use busbar_contract::abi::sdk::cred::Cred;
 use busbar_contract::abi::sdk::hmac::hmac_sha1;
 use percent_encoding::percent_decode;
-use std::borrow::Cow;
 use std::cell::RefCell;
 use zeroize::Zeroizing;
 
@@ -22,6 +21,28 @@ use zeroize::Zeroizing;
 struct Scratch {
     /// The bytes signed after the URL.
     signed: Vec<u8>,
+    /// The decoded form parameters, each name then its value, in arrival order.
+    decoded: Vec<u8>,
+    /// Where each distinct parameter sits in `decoded`, in signing order.
+    spans: Vec<Span>,
+}
+
+/// One decoded form parameter inside [`Scratch::decoded`]: where its name starts and the lengths of
+/// its name and value.
+#[derive(Clone, Copy)]
+struct Span {
+    at: usize,
+    name: usize,
+    value: usize,
+}
+
+/// The name and value `span` locates in `decoded`.
+fn pair<'d>(decoded: &'d [u8], span: &Span) -> (&'d [u8], &'d [u8]) {
+    let name_end = span.at + span.name;
+    (
+        &decoded[span.at..name_end],
+        &decoded[name_end..name_end + span.value],
+    )
 }
 
 /// The most capacity a thread keeps in each scratch buffer between requests.
@@ -31,6 +52,8 @@ thread_local! {
     static SCRATCH: RefCell<Scratch> = const {
         RefCell::new(Scratch {
             signed: Vec::new(),
+            decoded: Vec::new(),
+            spans: Vec::new(),
         })
     };
 }
@@ -38,11 +61,15 @@ thread_local! {
 impl Scratch {
     fn reset(&mut self) {
         self.signed.clear();
+        self.decoded.clear();
+        self.spans.clear();
     }
 
     /// Drop an outsized allocation a hostile request grew, keeping the common case's buffers.
     fn trim(&mut self) {
         self.signed.shrink_to(SCRATCH_KEEP);
+        self.decoded.shrink_to(SCRATCH_KEEP);
+        self.spans.shrink_to(SCRATCH_KEEP);
     }
 }
 
@@ -255,21 +282,22 @@ pub(crate) fn twilio_form_verify(
     body: &[u8],
     presented: &[u8],
 ) -> Result<bool, FormRefusal> {
-    let pairs = twilio_form_pairs(body)?;
+    twilio_form_check(body)?;
     let Some(tag) = Tag::decode(presented.trim_ascii()) else {
         return Ok(false);
     };
     Ok(SCRATCH.with_borrow_mut(|scratch| {
         scratch.reset();
-        let signed = &mut scratch.signed;
-        for (name, value) in &pairs {
-            signed.extend_from_slice(name.as_bytes());
-            signed.extend_from_slice(value.as_bytes());
+        twilio_form_pairs(body, scratch);
+        for span in &scratch.spans {
+            let (name, value) = pair(&scratch.decoded, span);
+            scratch.signed.extend_from_slice(name);
+            scratch.signed.extend_from_slice(value);
         }
         let matched = twilio_tag_matches(
             key,
             tag.bytes(),
-            url.then(signed.as_slice()).parts(),
+            url.then(scratch.signed.as_slice()).parts(),
             alternate_origin,
         );
         scratch.trim();
@@ -277,15 +305,10 @@ pub(crate) fn twilio_form_verify(
     }))
 }
 
-/// One decoded form parameter: its name and its value.
-type FormPair<'a> = (Cow<'a, str>, Cow<'a, str>);
-
-/// A `twilio` form `body`'s parameters, decoded by `form_urlencoded` (`+` is a space) in the order
-/// [`twilio_pairs`] signs them: sorted by name then value, a repeated identical pair once. Refused
-/// before anything is decoded: more than [`MAX_FORM_PAIRS`] non-empty pairs, a `%` not followed by
-/// two hex digits, or decoded bytes that are not UTF-8 (Twilio signs text; a lossy decode would let
-/// two different bodies share one signature).
-pub(crate) fn twilio_form_pairs(body: &[u8]) -> Result<Vec<FormPair<'_>>, FormRefusal> {
+/// Refuse a `twilio` form `body` before anything is decoded: more than [`MAX_FORM_PAIRS`] non-empty
+/// pairs, a `%` not followed by two hex digits, or decoded bytes that are not UTF-8 (Twilio signs
+/// text; a lossy decode would let two different bodies share one signature).
+fn twilio_form_check(body: &[u8]) -> Result<(), FormRefusal> {
     let count = body
         .split(|b| *b == b'&')
         .filter(|pair| !pair.is_empty())
@@ -297,14 +320,33 @@ pub(crate) fn twilio_form_pairs(body: &[u8]) -> Result<Vec<FormPair<'_>>, FormRe
     if !form_body_is_text(body) {
         return Err(FormRefusal::Malformed);
     }
-    // The pairs are kept in key order, equal pairs collapsed, as they arrive.
-    let mut pairs: Vec<FormPair<'_>> = Vec::with_capacity(count);
-    for pair in form_urlencoded::parse(body) {
-        if let Err(at) = pairs.binary_search(&pair) {
-            pairs.insert(at, pair);
+    Ok(())
+}
+
+/// A checked `twilio` form `body`'s parameters, decoded by `form_urlencoded` (`+` is a space) into
+/// the scratch's own buffers, in the order they are signed: sorted by name then value, a repeated
+/// identical pair once.
+fn twilio_form_pairs(body: &[u8], scratch: &mut Scratch) {
+    for (name, value) in form_urlencoded::parse(body) {
+        let at = scratch.decoded.len();
+        scratch.decoded.extend_from_slice(name.as_bytes());
+        scratch.decoded.extend_from_slice(value.as_bytes());
+        let probe = (name.as_bytes(), value.as_bytes());
+        match scratch
+            .spans
+            .binary_search_by(|span| pair(&scratch.decoded, span).cmp(&probe))
+        {
+            Ok(_) => scratch.decoded.truncate(at),
+            Err(place) => scratch.spans.insert(
+                place,
+                Span {
+                    at,
+                    name: name.len(),
+                    value: value.len(),
+                },
+            ),
         }
     }
-    Ok(pairs)
 }
 
 /// Whether a form `body` is text Twilio could have sent: every `%` opens two hex digits (a stray
