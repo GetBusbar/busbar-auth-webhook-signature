@@ -336,7 +336,7 @@ impl WebhookSignature {
 /// key directly. Neither variant retains an unwiped key schedule.
 enum SigningKey {
     Twilio(Cred),
-    StandardWebhooks(zeroize::Zeroizing<Vec<u8>>),
+    StandardWebhooks(busbar_contract::secure::SecureVec),
 }
 
 /// The settings and the signing key one `open` or `refresh` built.
@@ -366,7 +366,7 @@ impl Keyed {
             return Err("secrets: `signing_secret` is not UTF-8");
         }
         let key = match settings.variant {
-            Variant::Twilio => SigningKey::Twilio(Cred::captured(zeroize::Zeroizing::new(secret.to_vec()))),
+            Variant::Twilio => SigningKey::Twilio(Cred::captured(busbar_contract::secure::SecureVec::from(secret))),
             Variant::StandardWebhooks => SigningKey::StandardWebhooks(
                 signature::standard_webhooks_key(secret).ok_or(
                     "secrets: `signing_secret` is not a standard-webhooks secret (base64, optionally `whsec_`-prefixed)"

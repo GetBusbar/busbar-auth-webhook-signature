@@ -45,7 +45,7 @@ fn the_opaque_twilio_key_matches_the_reference_signer_across_digest_boundaries()
     let params = owned(&[("Z", "last"), ("A", "z"), ("A", "b"), ("A", "b")]);
     for key_len in [1, 63, 64, 65, 80, 128] {
         let secret = vec![b'k'; key_len];
-        let key = Cred::captured(Zeroizing::new(secret.clone()));
+        let key = Cred::captured(SecureVec::from(secret.clone()));
         for url_len in [0, 55, 56, 63, 64, 65, 127, 128, 129] {
             let url = vec![b'u'; url_len];
             let expected = twilio_expected(&key, &url, &params);
@@ -65,7 +65,7 @@ fn the_opaque_twilio_key_matches_the_reference_signer_across_digest_boundaries()
 
 #[test]
 fn both_twilio_url_spellings_share_the_same_ordered_parameters_and_refuse_other_messages() {
-    let key = Cred::captured(Zeroizing::new(TOKEN.to_vec()));
+    let key = Cred::captured(SecureVec::from(TOKEN.to_vec()));
     let params = owned(&[("Z", "last"), ("A", "z"), ("A", "b"), ("A", "b")]);
     let alternate = b"https://mycompany.com:443/myapp.php?foo=1&bar=2";
     for url in [URL, alternate.as_slice()] {
@@ -247,7 +247,7 @@ const SW_BODY: &[u8] = br#"{"test": 2432232314}"#;
 const SW_PUBLISHED: &[u8] = b"v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=";
 const FIVE_MIN: u64 = 300;
 
-fn sw_key() -> Zeroizing<Vec<u8>> {
+fn sw_key() -> SecureVec {
     standard_webhooks_key(SW_SECRET).expect("a whsec_ secret")
 }
 
@@ -461,7 +461,7 @@ fn the_expected_standard_webhooks_tag_is_wiped_on_drop() {
 /// default-port alternate, and the same refusal of a body that is not a form body.
 #[test]
 fn the_borrowed_form_path_judges_exactly_as_the_owned_parameters() {
-    let key = Cred::captured(Zeroizing::new(TOKEN.to_vec()));
+    let key = Cred::captured(SecureVec::from(TOKEN.to_vec()));
     let alternate = b"https://mycompany.com:443/myapp.php?foo=1&bar=2";
     let bodies: &[&[u8]] = &[
         b"",
@@ -538,7 +538,7 @@ fn the_borrowed_form_path_judges_exactly_as_the_owned_parameters() {
 /// that is a prefix of another.
 #[test]
 fn pairs_sign_in_their_decoded_tuple_order() {
-    let key = Cred::captured(Zeroizing::new(TOKEN.to_vec()));
+    let key = Cred::captured(SecureVec::from(TOKEN.to_vec()));
     for body in [
         &b"a&a=&b"[..],
         b"a=&a&a=x",
@@ -562,7 +562,7 @@ fn pairs_sign_in_their_decoded_tuple_order() {
 /// refused before its signature is judged, even when it is genuinely signed.
 #[test]
 fn red_a_twilio_form_body_over_the_pair_cap_is_refused_and_one_at_it_verifies() {
-    let key = Cred::captured(Zeroizing::new(TOKEN.to_vec()));
+    let key = Cred::captured(SecureVec::from(TOKEN.to_vec()));
     let body = |pairs: usize| {
         (0..pairs)
             .map(|i| format!("p{i}=v{i}"))
@@ -634,7 +634,7 @@ fn a_stack_decoded_tag_is_the_owned_decode_of_every_value_that_can_be_a_tag() {
 /// and either spelling of the origin judges as the assembled URL did.
 #[test]
 fn twilio_url_parts_sign_the_assembled_url() {
-    let key = Cred::captured(Zeroizing::new(TOKEN.to_vec()));
+    let key = Cred::captured(SecureVec::from(TOKEN.to_vec()));
     let origin = b"https://mycompany.com";
     let alternate = b"https://mycompany.com:443";
     for (path, query) in [
@@ -700,7 +700,7 @@ fn the_body_digest_is_the_wiped_sha256() {
 /// Red on the byte-wise decoder, which signed the raw bytes.
 #[test]
 fn red_a_form_body_that_does_not_decode_to_utf8_is_refused() {
-    let key = Cred::captured(Zeroizing::new(TOKEN.to_vec()));
+    let key = Cred::captured(SecureVec::from(TOKEN.to_vec()));
     for bad in [
         &b"k=%ff"[..],
         b"k=%ff%00&k=%FF",

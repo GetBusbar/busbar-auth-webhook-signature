@@ -11,9 +11,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_contract::abi::sdk::cred::Cred;
 use busbar_contract::abi::sdk::hmac::hmac_sha1;
+use busbar_contract::secure::{SecureArray, SecureVec};
 use percent_encoding::percent_decode;
 use std::cell::RefCell;
-use zeroize::Zeroizing;
 
 /// Per-thread reused working buffers of one signature judgment, so a request allocates none of them
 /// once its thread is warm: the signed bytes after the URL. The
@@ -214,7 +214,10 @@ impl Tag {
 
 impl Drop for Tag {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.buf[..self.len]);
+        // A plain fill, kept by black_box (as busbar_contract::secure's hot wipes are): only the
+        // decoded prefix ever held tag bytes.
+        self.buf[..self.len].fill(0);
+        std::hint::black_box(&self.buf[..self.len]);
     }
 }
 
@@ -393,15 +396,13 @@ pub fn body_sha256_matches(body: &[u8], expected_hex: &[u8]) -> bool {
 /// `None` = not base64, or empty. The key is decoded into a buffer sized once and wiped on drop
 /// (auth material is zeroised).
 #[must_use]
-pub(crate) fn standard_webhooks_key(secret: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn standard_webhooks_key(secret: &[u8]) -> Option<SecureVec> {
     let secret = secret.trim_ascii();
     let b64 = secret.strip_prefix(b"whsec_").unwrap_or(secret);
-    let mut key = Zeroizing::new(Vec::with_capacity(b64.len() / 4 * 3 + 3));
-    STANDARD
-        .decode_vec(b64, &mut key)
-        .ok()
-        .map(|()| key)
-        .filter(|k| !k.is_empty())
+    let mut key = SecureVec::zeroed(b64.len() / 4 * 3 + 3);
+    let len = STANDARD.decode_slice(b64, &mut key).ok()?;
+    key.truncate(len);
+    (len != 0).then_some(key)
 }
 
 /// The expected HMAC-SHA256 tag of one message under `key` (the decoded secret), in a buffer that is
@@ -413,7 +414,7 @@ pub(crate) fn standard_webhooks_expected(
     id: &[u8],
     timestamp: &[u8],
     body: &[u8],
-) -> Zeroizing<[u8; 32]> {
+) -> SecureArray<32> {
     SCRATCH.with_borrow_mut(|scratch| {
         scratch.reset();
         let signed = &mut scratch.signed;

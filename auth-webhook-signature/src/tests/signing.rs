@@ -22,7 +22,7 @@ pub(crate) fn twilio_expected(
     key: &Cred,
     url: &[u8],
     params: &[(Vec<u8>, Vec<u8>)],
-) -> Zeroizing<[u8; 20]> {
+) -> SecureArray<20> {
     hmac_sha1(key, &twilio_parts(url, params))
 }
 
@@ -63,7 +63,7 @@ pub(crate) fn twilio_verify(
     params: &[(Vec<u8>, Vec<u8>)],
     presented: &[u8],
 ) -> bool {
-    let secret = Cred::captured(Zeroizing::new(secret.to_vec()));
+    let secret = Cred::captured(SecureVec::from(secret.to_vec()));
     twilio_verify_cred(&secret, url, params, presented)
 }
 

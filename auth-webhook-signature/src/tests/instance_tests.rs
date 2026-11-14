@@ -506,11 +506,13 @@ fn the_signing_key_is_held_opaque_or_wiped_on_drop() {
     let current = sw.current();
     match &current.key {
         SigningKey::StandardWebhooks(key) => {
-            let _: &zeroize::Zeroizing<Vec<u8>> = key;
+            let _: &busbar_contract::secure::SecureVec = key;
             wipes(key);
             assert_eq!(
-                key,
-                &signature::standard_webhooks_key(SW_SECRET).expect("decodes")
+                key.as_slice(),
+                signature::standard_webhooks_key(SW_SECRET)
+                    .expect("decodes")
+                    .as_slice()
             );
         }
         SigningKey::Twilio(_) => panic!("a Standard Webhooks secret must be decoded"),
