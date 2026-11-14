@@ -12,7 +12,6 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-#[allow(dead_code, unused_imports)]
 #[path = "../src/lib.rs"]
 mod implementation;
 use busbar_contract::abi::sdk::auth_door::Verdict;
