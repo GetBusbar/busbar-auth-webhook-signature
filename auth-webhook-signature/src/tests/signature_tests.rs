@@ -472,7 +472,6 @@ fn the_borrowed_form_path_judges_exactly_as_the_owned_parameters() {
         b"x=%41&x=A&x=a+b&x=a%20b&x=%c3%a9",
         b"Z=last&A=z&A=b&A=b&=v&n=",
         b"b=2&a=10&a=9&a=1",
-        b"k=%ff%00&k=%FF",
     ];
     for body in bodies {
         let params = form_params(body).expect("a form body");
@@ -740,4 +739,39 @@ fn the_body_digest_is_the_wiped_sha256() {
             *busbar_contract::abi::sdk::hmac::sha256(&[&body])
         );
     }
+}
+
+/// DEPENDENCY-LADDER S18, the one named change: a `twilio` form body is text. Twilio signs its
+/// parameters as UTF-8 strings, so a body whose decoded bytes are not UTF-8 is not a form body
+/// Twilio sent, and is refused before its signature is judged, as a malformed escape is. Judging
+/// it over a lossy decode instead would let `%FF` and `%EF%BF%BD` (U+FFFD) share one signature.
+/// Red on the byte-wise decoder, which signed the raw bytes.
+#[test]
+fn red_a_form_body_that_does_not_decode_to_utf8_is_refused() {
+    let key = Cred::captured(Zeroizing::new(TOKEN.to_vec()));
+    for bad in [
+        &b"k=%ff"[..],
+        b"k=%ff%00&k=%FF",
+        b"k=%C3",
+        b"%80=v",
+        b"a=%C3&b=%A9",
+        b"a=%ED%A0%80",
+    ] {
+        let raw: Vec<(Vec<u8>, Vec<u8>)> = vec![(b"k".to_vec(), vec![0xff])];
+        let signature = twilio_sign(TOKEN, URL, &raw);
+        for presented in [signature.as_bytes(), PUBLISHED] {
+            assert_eq!(
+                twilio_form_verify_either_cred(&key, URL, None, bad, presented),
+                Err(FormRefusal::Malformed),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+    let params = owned(&[("k", "\u{e9}\u{fffd}")]);
+    let signature = twilio_sign(TOKEN, URL, &params);
+    assert_eq!(
+        twilio_form_verify_either_cred(&key, URL, None, b"k=%C3%A9%EF%BF%BD", signature.as_bytes()),
+        Ok(true)
+    );
 }
