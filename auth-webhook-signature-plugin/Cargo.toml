@@ -32,3 +32,5 @@ busbar-contract = { workspace = true, features = ["test-seal"] }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_AUTH_WEBHOOK_SIGNATURE_TEST_PLUGIN"]
+[lints]
+workspace = true
