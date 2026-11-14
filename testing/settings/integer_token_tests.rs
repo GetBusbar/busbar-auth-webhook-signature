@@ -18,13 +18,13 @@ fn settings_schema_profile_distinguishes_mathematical_integers_from_tokens() {
         let standard = jsonschema::validator_for(&schema).unwrap();
         let profile = validator(&schema).unwrap();
         for token in ["1.0", "1e0", "1E+0", "0.0", "0e0", "-0.0", "-0e0"] {
-            let value: Value = serde_json::from_str(token).unwrap();
+            let value = instance(token.as_bytes()).unwrap();
             assert!(standard.is_valid(&value), "standard: {token}");
             assert!(!profile.is_valid(&value), "profile: {token}");
             assert!(profile.validate(&value).is_err(), "validate: {token}");
         }
         for token in ["0", "1", "4294967295"] {
-            assert!(profile.is_valid(&serde_json::from_str(token).unwrap()));
+            assert!(profile.is_valid(&instance(token.as_bytes()).unwrap()));
         }
         for token in [
             "true",
@@ -34,7 +34,7 @@ fn settings_schema_profile_distinguishes_mathematical_integers_from_tokens() {
             "18446744073709551616",
             "-9223372036854775809",
         ] {
-            assert!(!profile.is_valid(&serde_json::from_str(token).unwrap()));
+            assert!(!profile.is_valid(&instance(token.as_bytes()).unwrap()));
         }
         // A native settings parser reads an integer field through serde_json's typed reader.
         // The profile judges every token as that reader does, with or without
@@ -63,7 +63,7 @@ fn settings_schema_profile_distinguishes_mathematical_integers_from_tokens() {
             } else {
                 serde_json::from_str::<u64>(token).is_ok()
             };
-            let value: Value = serde_json::from_str(token).unwrap();
+            let value = instance(token.as_bytes()).unwrap();
             assert_eq!(profile.is_valid(&value), native, "{kind} native: {token}");
             assert_eq!(
                 profile.validate(&value).is_ok(),
@@ -97,7 +97,7 @@ fn settings_schema_profile_keeps_applicator_branches_and_noninteger_values() {
         r#"{"count":4294967295}"#,
     ] {
         assert!(
-            profile.is_valid(&serde_json::from_str(text).unwrap()),
+            profile.is_valid(&instance(text.as_bytes()).unwrap()),
             "{text}"
         );
     }
@@ -107,7 +107,7 @@ fn settings_schema_profile_keeps_applicator_branches_and_noninteger_values() {
         r#"{"count":4294967296}"#,
     ] {
         assert!(
-            !profile.is_valid(&serde_json::from_str(text).unwrap()),
+            !profile.is_valid(&instance(text.as_bytes()).unwrap()),
             "{text}"
         );
     }
@@ -120,7 +120,7 @@ fn settings_schema_profile_keeps_applicator_branches_and_noninteger_values() {
     ] {
         let native =
             serde_json::from_str::<std::collections::BTreeMap<String, Option<u32>>>(text).is_ok();
-        let value: Value = serde_json::from_str(text).unwrap();
+        let value = instance(text.as_bytes()).unwrap();
         assert_eq!(profile.is_valid(&value), native, "native: {text}");
         assert_eq!(profile.validate(&value).is_ok(), native, "native: {text}");
     }
@@ -161,7 +161,7 @@ fn settings_schema_profile_preserves_nullable_integer_type_unions() {
         r#"{"count":null,"null_only":true}"#,
     ] {
         assert!(
-            profile.is_valid(&serde_json::from_str(text).unwrap()),
+            profile.is_valid(&instance(text.as_bytes()).unwrap()),
             "{text}"
         );
     }
@@ -173,11 +173,36 @@ fn settings_schema_profile_preserves_nullable_integer_type_unions() {
         r#"{"count":1,"null_only":true}"#,
     ] {
         assert!(
-            !profile.is_valid(&serde_json::from_str(text).unwrap()),
+            !profile.is_valid(&instance(text.as_bytes()).unwrap()),
             "{text}"
         );
     }
     let nonnullable = json!({"x-busbar-settings-profile":"integer-token-v1",
         "type":"integer", "x-busbar-integer-token":"unsigned"});
     assert!(!validator(&nonnullable).unwrap().is_valid(&Value::Null));
+}
+
+#[test]
+fn settings_instance_keeps_the_document_and_reads_numbers_as_the_typed_reader() {
+    let text = " {\"a\" : [ 1 , \"x\\\"y\\u00e9\" , true , false , null , {\"b\":-2,\"\":[]} ] ,\n\
+        \"c\":1.5,\"d\":{},\"a\":0,\"e\":18446744073709551615,\"f\":-9223372036854775808} ";
+    assert_eq!(
+        instance(text.as_bytes()).unwrap(),
+        serde_json::from_str::<Value>(text).unwrap()
+    );
+    for token in ["-0", "-0.0", "0e0", "1.0", "18446744073709551616"] {
+        let read = instance(token.as_bytes()).unwrap();
+        assert_eq!(
+            read,
+            json!(serde_json::from_str::<f64>(token).unwrap()),
+            "{token}"
+        );
+        assert!(
+            read.as_u64().is_none() && read.as_i64().is_none(),
+            "{token}"
+        );
+    }
+    for text in ["", "{", "[1,]", "-", "01", "1e400", "{\"a\":1}x"] {
+        assert!(instance(text.as_bytes()).is_err(), "{text:?}");
+    }
 }
