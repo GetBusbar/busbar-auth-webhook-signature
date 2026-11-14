@@ -14,7 +14,7 @@
 
 pub use busbar_auth_webhook_signature::{door, MACRO_DOOR};
 
-/// The exported door: the macro's `#[no_mangle]` symbol is the one exemption.
+/// The exported door: the macro's `#[no_mangle]` symbol.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -32,9 +32,5 @@ pub use busbar_auth_webhook_signature::{door, MACRO_DOOR};
     )
 )]
 mod exported {
-    #[expect(
-        unsafe_code,
-        reason = "boot: the export macro's #[unsafe(no_mangle)] symbol is the one reviewed exemption"
-    )]
     busbar_contract::export_door!(busbar_auth_webhook_signature::door);
 }

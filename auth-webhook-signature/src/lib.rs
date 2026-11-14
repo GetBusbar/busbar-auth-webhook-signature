@@ -33,8 +33,8 @@ use busbar_contract::abi::auth::{AuthPoints, AuthTail};
 use busbar_contract::abi::mechanism::call::AbiStr;
 use busbar_contract::abi::mechanism::door::{MarkWord, Statement};
 use busbar_contract::abi::sdk::auth_door::{
-    carrier, verify_tail, with_tail, Answer, Strip, Verdict, VerifiedIdentity, VerifyOp,
-    VerifyPlugin, VerifyView,
+    carrier, strip_field, verify_tail, with_tail, Answer, Strip, Verdict, VerifiedIdentity,
+    VerifyOp, VerifyPlugin, VerifyView,
 };
 use busbar_contract::abi::sdk::cred::Cred;
 use busbar_contract::abi::sdk::door::{abi_str, statement};
@@ -92,6 +92,21 @@ impl Variant {
                 WEBHOOK_TIMESTAMP_HEADER,
                 WEBHOOK_SIGNATURE_HEADER,
             ],
+        }
+    }
+
+    /// [`Variant::signature_lines`] as the strips every `verify` answers, a `const` list: no
+    /// per-request allocation.
+    fn strips(self) -> &'static [Strip] {
+        const TWILIO: &[Strip] = &[strip_field(TWILIO_SIGNATURE_HEADER)];
+        const STANDARD_WEBHOOKS: &[Strip] = &[
+            strip_field(WEBHOOK_ID_HEADER),
+            strip_field(WEBHOOK_TIMESTAMP_HEADER),
+            strip_field(WEBHOOK_SIGNATURE_HEADER),
+        ];
+        match self {
+            Variant::Twilio => TWILIO,
+            Variant::StandardWebhooks => STANDARD_WEBHOOKS,
         }
     }
 }
@@ -446,18 +461,10 @@ impl Keyed {
             .saturating_sub(r.now)
             .saturating_add(1);
 
-        let key = match std::str::from_utf8(id) {
-            Ok(id) => format!("standard-webhooks/{ts}/{id}"),
-            Err(_) => {
-                use std::fmt::Write as _;
-                let mut key = format!("standard-webhooks-raw/{ts}/");
-                for b in id {
-                    let _ = write!(key, "{b:02x}");
-                }
-                key
-            }
-        };
-        Ok(Some(Box::new(Replay { key, ttl_secs: ttl })))
+        Ok(Some(Box::new(Replay {
+            key: replay_key(ts, id),
+            ttl_secs: ttl,
+        })))
     }
 
     /// Twilio: a GET or HEAD signs the URL; a POST whose URL carries `bodySHA256` signs the URL and binds
@@ -470,14 +477,11 @@ impl Keyed {
             return Err(MISMATCH);
         };
         let origin = self.settings.origin.as_deref().unwrap_or_default();
-        let url = twilio_url(origin, r.path, r.query);
-        let alt_url = self
-            .alt_origin
-            .as_deref()
-            .map(|origin| twilio_url(origin, r.path, r.query));
+        let url = signature::SignedParts::url(origin.as_bytes(), r.path, r.query);
+        let alt_origin = self.alt_origin.as_deref().map(str::as_bytes);
 
-        let verified = |params: &[(Vec<u8>, Vec<u8>)]| {
-            signature::twilio_verify_either_cred(key, &url, alt_url.as_deref(), params, presented)
+        let verified = || {
+            signature::twilio_verify_url(key, url, alt_origin, presented)
                 .then_some(())
                 .ok_or(MISMATCH)
         };
@@ -485,7 +489,7 @@ impl Keyed {
             if r.body.is_some_and(|b| !b.is_empty()) {
                 return Err("get-with-body");
             }
-            return verified(&[]);
+            return verified();
         }
 
         let Some(body) = r.body else {
@@ -495,21 +499,15 @@ impl Keyed {
             .query
             .and_then(|q| signature::query_param(q, b"bodySHA256"))
         {
-            Some(digest) if signature::body_sha256_matches(body, digest) => verified(&[]),
+            Some(digest) if signature::body_sha256_matches(body, digest) => verified(),
             Some(_) => Err("body-digest-mismatch"),
-            None => signature::twilio_form_verify_either_cred(
-                key,
-                &url,
-                alt_url.as_deref(),
-                body,
-                presented,
-            )
-            .map_err(|refusal| match refusal {
-                signature::FormRefusal::Malformed => "bad-form-body",
-                signature::FormRefusal::TooManyPairs => "too-many-form-pairs",
-            })?
-            .then_some(())
-            .ok_or(MISMATCH),
+            None => signature::twilio_form_verify(key, url, alt_origin, body, presented)
+                .map_err(|refusal| match refusal {
+                    signature::FormRefusal::Malformed => "bad-form-body",
+                    signature::FormRefusal::TooManyPairs => "too-many-form-pairs",
+                })?
+                .then_some(())
+                .ok_or(MISMATCH),
         }
     }
 
@@ -526,16 +524,36 @@ impl Keyed {
     }
 }
 
-/// The URL the sender requested: `origin`, the received path, and `?query` when the request had
-/// one.
-fn twilio_url(origin: &str, path: &[u8], query: Option<&[u8]>) -> Vec<u8> {
-    let mut url = origin.as_bytes().to_vec();
-    url.extend_from_slice(path);
-    if let Some(q) = query {
-        url.push(b'?');
-        url.extend_from_slice(q);
+/// The replay key of a verified Standard Webhooks attempt: `standard-webhooks/<ts>/<id>` for a UTF-8
+/// id, else `standard-webhooks-raw/<ts>/<lower-case hex of the id>`, built in one allocation of
+/// exactly its length.
+fn replay_key(ts: u64, id: &[u8]) -> String {
+    use std::fmt::Write as _;
+    const UTF8: &str = "standard-webhooks/";
+    const RAW: &str = "standard-webhooks-raw/";
+    let digits = ts.checked_ilog10().map_or(1, |d| d as usize + 1);
+    match std::str::from_utf8(id) {
+        Ok(id) => {
+            let mut key = String::with_capacity(UTF8.len() + digits + 1 + id.len());
+            key.push_str(UTF8);
+            let _ = write!(key, "{ts}");
+            key.push('/');
+            key.push_str(id);
+            key
+        }
+        Err(_) => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut key = String::with_capacity(RAW.len() + digits + 1 + 2 * id.len());
+            key.push_str(RAW);
+            let _ = write!(key, "{ts}");
+            key.push('/');
+            for b in id {
+                key.push(char::from(HEX[usize::from(b >> 4)]));
+                key.push(char::from(HEX[usize::from(b & 0xf)]));
+            }
+            key
+        }
     }
-    url
 }
 
 impl VerifyPlugin for WebhookSignature {
@@ -595,13 +613,7 @@ impl VerifyPlugin for WebhookSignature {
             headers: &headers,
         });
         Poll::Ready(Answer {
-            strips: keyed
-                .settings
-                .variant
-                .signature_lines()
-                .iter()
-                .map(|n| Strip::field(*n))
-                .collect(),
+            fixed_strips: keyed.settings.variant.strips(),
             ..verdict.into()
         })
     }

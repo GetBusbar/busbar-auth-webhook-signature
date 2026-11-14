@@ -93,27 +93,3 @@ pub(crate) fn form_params(body: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
 fn form_decode(s: &[u8]) -> Option<Vec<u8>> {
     form_bytes(s).collect()
 }
-
-/// The parameters in the order a `twilio` signature signs them, as Twilio's reference validators
-/// build it: the DISTINCT names sorted, and under each name its DISTINCT values sorted (a repeated
-/// identical `name=value` pair is signed once).
-pub(crate) fn twilio_pairs(params: &[(Vec<u8>, Vec<u8>)]) -> Vec<(&[u8], &[u8])> {
-    let mut pairs: Vec<(&[u8], &[u8])> = params
-        .iter()
-        .map(|(n, v)| (n.as_slice(), v.as_slice()))
-        .collect();
-    pairs.sort_unstable();
-    pairs.dedup();
-    pairs
-}
-
-/// The URL then each sorted parameter name and value, as the borrowed parts of the signed string.
-pub(crate) fn twilio_parts<'a>(url: &'a [u8], params: &'a [(Vec<u8>, Vec<u8>)]) -> Vec<&'a [u8]> {
-    let mut parts = Vec::with_capacity(1 + params.len() * 2);
-    parts.push(url);
-    for (name, value) in twilio_pairs(params) {
-        parts.push(name);
-        parts.push(value);
-    }
-    parts
-}

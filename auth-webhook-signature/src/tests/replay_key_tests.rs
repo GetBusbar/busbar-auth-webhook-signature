@@ -156,3 +156,41 @@ fn the_key_is_the_timestamp_and_the_id_unambiguously() {
     );
     assert_ne!(key(b"evt-\xff", T0), key(b"evt-\xff", T0 + 1));
 }
+
+/// The replay key is byte for byte what the earlier `format!` construction built, for UTF-8 and
+/// non-UTF-8 ids and timestamps of every digit count, and is allocated once at exactly its length.
+#[test]
+fn the_replay_key_matches_the_formatted_key_and_is_sized_exactly() {
+    fn formatted(ts: u64, id: &[u8]) -> String {
+        match std::str::from_utf8(id) {
+            Ok(id) => format!("standard-webhooks/{ts}/{id}"),
+            Err(_) => {
+                use std::fmt::Write as _;
+                let mut key = format!("standard-webhooks-raw/{ts}/");
+                for b in id {
+                    let _ = write!(key, "{b:02x}");
+                }
+                key
+            }
+        }
+    }
+    let ids: [&[u8]; 7] = [
+        b"",
+        b"msg_p5jXN8AQM9LWM0D4loKWxJek",
+        "msg-\u{e9}\u{1f600}".as_bytes(),
+        b"\xff",
+        b"msg_\x00\x7f\x80\xfe\xff",
+        &[0xc3; 300],
+        b"a/b",
+    ];
+    let mut timestamps = vec![0, 1, 9, 10, 99, 100, T0, u64::MAX];
+    timestamps.extend((0..20).map(|e| 10_u64.pow(e)));
+    timestamps.extend((1..20).map(|e| 10_u64.pow(e) - 1));
+    for ts in timestamps {
+        for id in ids {
+            let key = replay_key(ts, id);
+            assert_eq!(key, formatted(ts, id), "ts {ts} id {id:?}");
+            assert_eq!(key.capacity(), key.len(), "ts {ts} id {id:?}");
+        }
+    }
+}
