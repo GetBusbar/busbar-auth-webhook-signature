@@ -271,8 +271,10 @@ fn the_standard_webhooks_published_vector_signs_and_verifies() {
     );
 
     assert_eq!(
-        standard_webhooks_key(&SW_SECRET[6..]).expect("bare base64"),
-        sw_key()
+        standard_webhooks_key(&SW_SECRET[6..])
+            .expect("bare base64")
+            .as_slice(),
+        sw_key().as_slice()
     );
 }
 
@@ -393,8 +395,8 @@ fn red_a_stale_or_future_timestamp_is_refused_even_with_a_valid_signature() {
 
 #[test]
 fn a_secret_that_is_not_base64_has_no_key() {
-    assert_eq!(standard_webhooks_key(b"whsec_%%%"), None);
-    assert_eq!(standard_webhooks_key(b"whsec_"), None);
+    assert!(standard_webhooks_key(b"whsec_%%%").is_none());
+    assert!(standard_webhooks_key(b"whsec_").is_none());
 }
 
 #[test]
