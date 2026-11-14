@@ -59,7 +59,7 @@ fn twilio_pairs(params: &[(Vec<u8>, Vec<u8>)]) -> Vec<(&[u8], &[u8])> {
         .iter()
         .map(|(n, v)| (n.as_slice(), v.as_slice()))
         .collect();
-    pairs.sort_unstable();
+    pairs.sort();
     pairs.dedup();
     pairs
 }
@@ -292,8 +292,48 @@ pub(crate) fn twilio_form_pairs(
     if count > MAX_FORM_PAIRS {
         return Err(FormRefusal::TooManyPairs);
     }
-    if !form_body_is_text(body) {
-        return Err(FormRefusal::Malformed);
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.reset();
+        let Scratch { signed, spans } = &mut *scratch;
+        let base = body.as_ptr().addr();
+        for pair in body.split(|b| *b == b'&').filter(non_empty) {
+            let (name, value) = form_pair(pair);
+            if !form_bytes(name)
+                .chain(form_bytes(value))
+                .all(|b| b.is_some())
+            {
+                return Err(FormRefusal::Malformed);
+            }
+            let start = pair.as_ptr().addr() - base;
+            spans.push((start, start + pair.len()));
+        }
+        let Some(tag) = Tag::decode(presented.trim_ascii()) else {
+            return Ok(false);
+        };
+        let pair_at = |span: &(usize, usize)| &body[span.0..span.1];
+        spans.sort_by(|a, b| form_pair_cmp(pair_at(a), pair_at(b)));
+        spans.dedup_by(|a, b| form_pair_cmp(pair_at(a), pair_at(b)).is_eq());
+        for span in spans.iter() {
+            let (name, value) = form_pair(pair_at(span));
+            signed.extend(form_bytes(name).flatten());
+            signed.extend(form_bytes(value).flatten());
+        }
+        let matched = twilio_tag_matches(
+            key,
+            tag.bytes(),
+            url.then(signed.as_slice()).parts(),
+            alternate_origin,
+        );
+        scratch.trim();
+        Ok(matched)
+    })
+}
+
+/// One form pair's raw name and value: split at the first `=`; no `=` = an empty value.
+fn form_pair(pair: &[u8]) -> (&[u8], &[u8]) {
+    match pair.iter().position(|b| *b == b'=') {
+        Some(at) => (&pair[..at], &pair[at + 1..]),
+        None => (pair, &b""[..]),
     }
     let mut pairs: Vec<(Cow<'_, str>, Cow<'_, str>)> = form_urlencoded::parse(body).collect();
     pairs.sort_unstable();

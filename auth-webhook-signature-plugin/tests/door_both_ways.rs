@@ -294,7 +294,7 @@ fn verify(p: &Plugin<Auth>, path: &str, query: Option<&str>, signature: Option<&
 /// sorted by name then value (Twilio's reference validators).
 fn twilio_signed_string(url: &[u8], params: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut pairs: Vec<&(Vec<u8>, Vec<u8>)> = params.iter().collect();
-    pairs.sort_unstable();
+    pairs.sort();
     pairs.dedup();
     let mut out = url.to_vec();
     for (name, value) in pairs {
