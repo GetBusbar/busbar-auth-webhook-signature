@@ -11,8 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_contract::abi::sdk::cred::Cred;
 use busbar_contract::abi::sdk::hmac::hmac_sha1;
-use percent_encoding::percent_decode;
-use std::borrow::Cow;
+use std::cell::RefCell;
 use zeroize::Zeroizing;
 
 /// Per-thread reused working buffers of one signature judgment, so a request allocates none of them
@@ -259,34 +258,10 @@ pub(crate) fn twilio_form_verify(
     body: &[u8],
     presented: &[u8],
 ) -> Result<bool, FormRefusal> {
-    let pairs = twilio_form_pairs(body)?;
-    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
-        return Ok(false);
-    };
-    let mut signed = Vec::with_capacity(body.len());
-    for (name, value) in &pairs {
-        signed.extend_from_slice(name.as_bytes());
-        signed.extend_from_slice(value.as_bytes());
-    }
-    Ok(twilio_tag_matches(
-        key,
-        tag.bytes(),
-        url.then(&signed).parts(),
-        alternate_origin,
-    ))
-}
-
-/// A `twilio` form `body`'s parameters, decoded by `form_urlencoded` (`+` is a space) in the order
-/// [`twilio_pairs`] signs them: sorted by name then value, a repeated identical pair once. Refused
-/// before anything is decoded: more than [`MAX_FORM_PAIRS`] non-empty pairs, a `%` not followed by
-/// two hex digits, or decoded bytes that are not UTF-8 (Twilio signs text; a lossy decode would let
-/// two different bodies share one signature).
-pub(crate) fn twilio_form_pairs(
-    body: &[u8],
-) -> Result<Vec<(Cow<'_, str>, Cow<'_, str>)>, FormRefusal> {
+    let non_empty = |pair: &&[u8]| !pair.is_empty();
     let count = body
         .split(|b| *b == b'&')
-        .filter(|pair| !pair.is_empty())
+        .filter(non_empty)
         .take(MAX_FORM_PAIRS + 1)
         .count();
     if count > MAX_FORM_PAIRS {
@@ -329,11 +304,24 @@ pub(crate) fn twilio_form_pairs(
     })
 }
 
-/// One form pair's raw name and value: split at the first `=`; no `=` = an empty value.
-fn form_pair(pair: &[u8]) -> (&[u8], &[u8]) {
-    match pair.iter().position(|b| *b == b'=') {
-        Some(at) => (&pair[..at], &pair[at + 1..]),
-        None => (pair, &b""[..]),
+/// A `twilio` form `body`'s parameters, decoded by `form_urlencoded` (`+` is a space) in the order
+/// [`twilio_pairs`] signs them: sorted by name then value, a repeated identical pair once. Refused
+/// before anything is decoded: more than [`MAX_FORM_PAIRS`] non-empty pairs, a `%` not followed by
+/// two hex digits, or decoded bytes that are not UTF-8 (Twilio signs text; a lossy decode would let
+/// two different bodies share one signature).
+pub(crate) fn twilio_form_pairs(
+    body: &[u8],
+) -> Result<Vec<(Cow<'_, str>, Cow<'_, str>)>, FormRefusal> {
+    let count = body
+        .split(|b| *b == b'&')
+        .filter(|pair| !pair.is_empty())
+        .take(MAX_FORM_PAIRS + 1)
+        .count();
+    if count > MAX_FORM_PAIRS {
+        return Err(FormRefusal::TooManyPairs);
+    }
+    if !form_body_is_text(body) {
+        return Err(FormRefusal::Malformed);
     }
     let mut pairs: Vec<(Cow<'_, str>, Cow<'_, str>)> = form_urlencoded::parse(body).collect();
     pairs.sort_unstable();
@@ -406,8 +394,18 @@ pub(crate) fn standard_webhooks_expected(
     timestamp: &[u8],
     body: &[u8],
 ) -> Zeroizing<[u8; 32]> {
-    let signed = standard_webhooks_signed(id, timestamp, body);
-    busbar_contract::abi::sdk::hmac::hmac_sha256(key, &signed)
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.reset();
+        let signed = &mut scratch.signed;
+        signed.extend_from_slice(id);
+        signed.push(b'.');
+        signed.extend_from_slice(timestamp);
+        signed.push(b'.');
+        signed.extend_from_slice(body);
+        let tag = busbar_contract::abi::sdk::hmac::hmac_sha256(key, signed.as_slice());
+        scratch.trim();
+        tag
+    })
 }
 
 /// Why a Standard Webhooks message did not verify.
