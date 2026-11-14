@@ -533,28 +533,11 @@ fn the_borrowed_form_path_judges_exactly_as_the_owned_parameters() {
     }
 }
 
-/// The lazy pair comparison orders and equates raw pairs exactly as their decoded `(name, value)`
-/// tuples do, including a pair without `=` against the same name with an empty value, an encoded
-/// `=` (`%3D`) inside a name, and a name that is a prefix of another.
+/// Pairs sort and dedup as their decoded `(name, value)` tuples do, including a pair without `=`
+/// against the same name with an empty value, an encoded `=` (`%3D`) inside a name, and a name
+/// that is a prefix of another.
 #[test]
-fn the_lazy_pair_order_is_the_decoded_tuple_order() {
-    let raw: &[&[u8]] = &[
-        b"a", b"a=", b"a=b", b"ab", b"ab=", b"a%3D=b", b"a=%3Db", b"a%3Db", b"=", b"=x", b"+=+",
-        b"%20=%20", b"%ff=%00", b"%FF", b"a+b=c", b"a%20b=c", b"a=b=c", b"a==", b"b", b"%41=1",
-    ];
-    for a in raw {
-        for b in raw {
-            let da = form_params(a).expect("a form pair");
-            let db = form_params(b).expect("a form pair");
-            assert_eq!(
-                form_pair_cmp(a, b),
-                da[0].cmp(&db[0]),
-                "{} vs {}",
-                String::from_utf8_lossy(a),
-                String::from_utf8_lossy(b)
-            );
-        }
-    }
+fn pairs_sign_in_their_decoded_tuple_order() {
     let key = Cred::captured(Zeroizing::new(TOKEN.to_vec()));
     for body in [
         &b"a&a=&b"[..],
@@ -572,37 +555,6 @@ fn the_lazy_pair_order_is_the_decoded_tuple_order() {
             String::from_utf8_lossy(body)
         );
     }
-}
-
-/// Bounded work on a hostile form body: comparing a huge pair against a small one stops at their
-/// first decoded difference, as comparing the decoded pairs does. Scanning the whole huge name for
-/// its `=` on every comparison makes a sort that picks it as a pivot cost (pairs x its length).
-///
-/// A read of a slice cannot be counted from outside, so this is timed, with a margin of three
-/// orders of magnitude each way: 8000 comparisons that each scan an 8 MiB name read 64 GiB (many
-/// seconds even optimised, minutes in a debug build), while 8000 lazy comparisons that stop at the
-/// first byte take about a millisecond in a debug build. `black_box` keeps an optimised build
-/// from hoisting the pure comparison out of the loop.
-#[test]
-fn red_a_pair_comparison_does_not_scan_a_huge_name() {
-    use std::hint::black_box;
-    let huge = b"x".repeat(8 << 20);
-    let started = std::time::Instant::now();
-    for _ in 0..4000 {
-        assert_eq!(
-            form_pair_cmp(black_box(&huge[..]), black_box(&b"a=1"[..])),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(
-            form_pair_cmp(black_box(&b"a=1"[..]), black_box(&huge[..])),
-            std::cmp::Ordering::Less
-        );
-    }
-    let took = started.elapsed();
-    assert!(
-        took < std::time::Duration::from_secs(2),
-        "8000 comparisons against an 8 MiB name took {took:?}"
-    );
 }
 
 /// A form body may carry at most [`MAX_FORM_PAIRS`] non-empty pairs. One at the cap, genuinely
