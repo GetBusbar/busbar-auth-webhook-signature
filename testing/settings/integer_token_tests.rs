@@ -36,13 +36,41 @@ fn settings_schema_profile_distinguishes_mathematical_integers_from_tokens() {
         ] {
             assert!(!profile.is_valid(&serde_json::from_str(token).unwrap()));
         }
-        let negative_zero: Value = serde_json::from_str("-0").unwrap();
-        let native_zero = if kind == "signed" {
-            negative_zero.as_i64().is_some()
-        } else {
-            negative_zero.as_u64().is_some()
-        };
-        assert_eq!(profile.is_valid(&negative_zero), native_zero);
+        // A native settings parser reads an integer field through serde_json's typed reader.
+        // The profile judges every token as that reader does, with or without
+        // arbitrary_precision: one judgement, not a second one from a normalised Value.
+        for token in [
+            "0",
+            "-0",
+            "1",
+            "-1",
+            "0.0",
+            "-0.0",
+            "0e0",
+            "-0e0",
+            "1.0",
+            "1e0",
+            "4294967295",
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "18446744073709551615",
+            "18446744073709551616",
+        ] {
+            let native = if kind == "signed" {
+                serde_json::from_str::<i64>(token).is_ok()
+            } else {
+                serde_json::from_str::<u64>(token).is_ok()
+            };
+            let value: Value = serde_json::from_str(token).unwrap();
+            assert_eq!(profile.is_valid(&value), native, "{kind} native: {token}");
+            assert_eq!(
+                profile.validate(&value).is_ok(),
+                native,
+                "{kind} native: {token}"
+            );
+        }
         assert!(profile.is_valid(&json!(i64::MAX)));
         assert_eq!(profile.is_valid(&json!(-1)), kind == "signed");
         assert_eq!(profile.is_valid(&json!(u64::MAX)), kind == "unsigned");
@@ -83,19 +111,19 @@ fn settings_schema_profile_keeps_applicator_branches_and_noninteger_values() {
             "{text}"
         );
     }
-    // Negative zero is governed by the native Number representation, including
-    // through $ref/anyOf. Preserve the case without inventing a lexical refusal.
-    let value: Value = serde_json::from_str(r#"{"count":-0}"#).unwrap();
-    let native = value["count"]
-        .as_u64()
-        .and_then(|count| u32::try_from(count).ok())
-        .is_some();
-    assert_eq!(profile.is_valid(&value), native, "native negative zero");
-    assert_eq!(
-        profile.validate(&value).is_ok(),
-        native,
-        "native negative zero"
-    );
+    // Through $ref/anyOf the profile still judges each token as the native typed reader does.
+    for text in [
+        r#"{"count":-0}"#,
+        r#"{"count":-0.0}"#,
+        r#"{"count":0}"#,
+        r#"{"count":-1}"#,
+    ] {
+        let native =
+            serde_json::from_str::<std::collections::BTreeMap<String, Option<u32>>>(text).is_ok();
+        let value: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(profile.is_valid(&value), native, "native: {text}");
+        assert_eq!(profile.validate(&value).is_ok(), native, "native: {text}");
+    }
 }
 
 #[test]
