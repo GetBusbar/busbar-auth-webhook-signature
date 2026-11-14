@@ -11,17 +11,17 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_contract::abi::sdk::cred::Cred;
 use busbar_contract::abi::sdk::hmac::hmac_sha1;
+use percent_encoding::percent_decode;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use zeroize::Zeroizing;
 
 /// Per-thread reused working buffers of one signature judgment, so a request allocates none of them
-/// once its thread is warm: the signed bytes after the URL, and the order of a form body's pairs. The
+/// once its thread is warm: the signed bytes after the URL. The
 /// buffers only ever hold request data (never the key) and are emptied before every use.
 struct Scratch {
     /// The bytes signed after the URL.
     signed: Vec<u8>,
-    /// Byte ranges of a form body's pairs, sorted into signing order.
-    spans: Vec<(usize, usize)>,
 }
 
 /// The most capacity a thread keeps in each scratch buffer between requests.
@@ -31,7 +31,6 @@ thread_local! {
     static SCRATCH: RefCell<Scratch> = const {
         RefCell::new(Scratch {
             signed: Vec::new(),
-            spans: Vec::new(),
         })
     };
 }
@@ -39,13 +38,11 @@ thread_local! {
 impl Scratch {
     fn reset(&mut self) {
         self.signed.clear();
-        self.spans.clear();
     }
 
     /// Drop an outsized allocation a hostile request grew, keeping the common case's buffers.
     fn trim(&mut self) {
         self.signed.shrink_to(SCRATCH_KEEP);
-        self.spans.shrink_to(SCRATCH_KEEP);
     }
 }
 
@@ -258,50 +255,21 @@ pub(crate) fn twilio_form_verify(
     body: &[u8],
     presented: &[u8],
 ) -> Result<bool, FormRefusal> {
-    let non_empty = |pair: &&[u8]| !pair.is_empty();
-    let count = body
-        .split(|b| *b == b'&')
-        .filter(non_empty)
-        .take(MAX_FORM_PAIRS + 1)
-        .count();
-    if count > MAX_FORM_PAIRS {
-        return Err(FormRefusal::TooManyPairs);
+    let pairs = twilio_form_pairs(body)?;
+    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
+        return Ok(false);
+    };
+    let mut signed = Vec::with_capacity(body.len());
+    for (name, value) in &pairs {
+        signed.extend_from_slice(name.as_bytes());
+        signed.extend_from_slice(value.as_bytes());
     }
-    SCRATCH.with_borrow_mut(|scratch| {
-        scratch.reset();
-        let Scratch { signed, spans } = &mut *scratch;
-        let base = body.as_ptr().addr();
-        for pair in body.split(|b| *b == b'&').filter(non_empty) {
-            let (name, value) = form_pair(pair);
-            if !form_bytes(name)
-                .chain(form_bytes(value))
-                .all(|b| b.is_some())
-            {
-                return Err(FormRefusal::Malformed);
-            }
-            let start = pair.as_ptr().addr() - base;
-            spans.push((start, start + pair.len()));
-        }
-        let Some(tag) = Tag::decode(presented.trim_ascii()) else {
-            return Ok(false);
-        };
-        let pair_at = |span: &(usize, usize)| &body[span.0..span.1];
-        spans.sort_by(|a, b| form_pair_cmp(pair_at(a), pair_at(b)));
-        spans.dedup_by(|a, b| form_pair_cmp(pair_at(a), pair_at(b)).is_eq());
-        for span in spans.iter() {
-            let (name, value) = form_pair(pair_at(span));
-            signed.extend(form_bytes(name).flatten());
-            signed.extend(form_bytes(value).flatten());
-        }
-        let matched = twilio_tag_matches(
-            key,
-            tag.bytes(),
-            url.then(signed.as_slice()).parts(),
-            alternate_origin,
-        );
-        scratch.trim();
-        Ok(matched)
-    })
+    Ok(twilio_tag_matches(
+        key,
+        tag.bytes(),
+        url.then(&signed).parts(),
+        alternate_origin,
+    ))
 }
 
 /// A `twilio` form `body`'s parameters, decoded by `form_urlencoded` (`+` is a space) in the order
@@ -324,7 +292,7 @@ pub(crate) fn twilio_form_pairs(
         return Err(FormRefusal::Malformed);
     }
     let mut pairs: Vec<(Cow<'_, str>, Cow<'_, str>)> = form_urlencoded::parse(body).collect();
-    pairs.sort_unstable();
+    pairs.sort();
     pairs.dedup();
     Ok(pairs)
 }
