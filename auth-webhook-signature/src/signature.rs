@@ -49,7 +49,7 @@ fn twilio_pairs(params: &[(Vec<u8>, Vec<u8>)]) -> Vec<(&[u8], &[u8])> {
         .iter()
         .map(|(n, v)| (n.as_slice(), v.as_slice()))
         .collect();
-    pairs.sort_unstable();
+    pairs.sort();
     pairs.dedup();
     pairs
 }
@@ -274,7 +274,7 @@ pub(crate) fn twilio_form_verify(
     let Some(tag) = Tag::decode(presented.trim_ascii()) else {
         return Ok(false);
     };
-    pairs.sort_unstable_by(|a, b| form_pair_cmp(a, b));
+    pairs.sort_by(|a, b| form_pair_cmp(a, b));
     pairs.dedup_by(|a, b| form_pair_cmp(a, b).is_eq());
     let mut signed = Vec::with_capacity(body.len());
     for pair in pairs {
