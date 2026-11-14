@@ -11,32 +11,41 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_contract::abi::sdk::cred::Cred;
 use busbar_contract::abi::sdk::hmac::hmac_sha1;
+use std::cell::RefCell;
 use zeroize::Zeroizing;
 
-/// `origin` (`scheme://authority`) with its scheme's default port added when it has none, or
-/// removed when it is that default: the other form of the URL Twilio's reference validators accept.
-/// The defaults are `https`/`wss` 443 and `http`/`ws` 80. `None` = no toggle applies: the scheme
-/// has no known default port, or the origin carries an explicit non-default port.
-#[must_use]
-pub(crate) fn origin_with_default_port_toggled(origin: &str) -> Option<String> {
-    let (scheme, authority) = origin.split_once("://")?;
-    let default = match scheme.to_ascii_lowercase().as_str() {
-        "https" | "wss" => "443",
-        "http" | "ws" => "80",
-        _ => return None,
-    };
+/// Per-thread reused working buffers of one signature judgment, so a request allocates none of them
+/// once its thread is warm: the signed bytes after the URL, and the order of a form body's pairs. The
+/// buffers only ever hold request data (never the key) and are emptied before every use.
+struct Scratch {
+    /// The bytes signed after the URL.
+    signed: Vec<u8>,
+    /// Byte ranges of a form body's pairs, sorted into signing order.
+    spans: Vec<(usize, usize)>,
+}
 
-    let host_at = authority.rfind('@').map_or(0, |at| at + 1);
-    let host = &authority[host_at..];
-    match host.rfind(':') {
-        Some(colon)
-            if !host[colon + 1..].is_empty()
-                && host[colon + 1..].bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            (&host[colon + 1..] == default)
-                .then(|| format!("{scheme}://{}{}", &authority[..host_at], &host[..colon]))
-        }
-        _ => Some(format!("{origin}:{default}")),
+/// The most capacity a thread keeps in each scratch buffer between requests.
+const SCRATCH_KEEP: usize = 64 * 1024;
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = const {
+        RefCell::new(Scratch {
+            signed: Vec::new(),
+            spans: Vec::new(),
+        })
+    };
+}
+
+impl Scratch {
+    fn reset(&mut self) {
+        self.signed.clear();
+        self.spans.clear();
+    }
+
+    /// Drop an outsized allocation a hostile request grew, keeping the common case's buffers.
+    fn trim(&mut self) {
+        self.signed.shrink_to(SCRATCH_KEEP);
+        self.spans.shrink_to(SCRATCH_KEEP);
     }
 }
 
@@ -260,34 +269,41 @@ pub(crate) fn twilio_form_verify(
     if count > MAX_FORM_PAIRS {
         return Err(FormRefusal::TooManyPairs);
     }
-    let mut pairs: Vec<&[u8]> = Vec::with_capacity(count);
-    for pair in body.split(|b| *b == b'&').filter(non_empty) {
-        let (name, value) = form_pair(pair);
-        if !form_bytes(name)
-            .chain(form_bytes(value))
-            .all(|b| b.is_some())
-        {
-            return Err(FormRefusal::Malformed);
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.reset();
+        let Scratch { signed, spans } = &mut *scratch;
+        let base = body.as_ptr().addr();
+        for pair in body.split(|b| *b == b'&').filter(non_empty) {
+            let (name, value) = form_pair(pair);
+            if !form_bytes(name)
+                .chain(form_bytes(value))
+                .all(|b| b.is_some())
+            {
+                return Err(FormRefusal::Malformed);
+            }
+            let start = pair.as_ptr().addr() - base;
+            spans.push((start, start + pair.len()));
         }
-        pairs.push(pair);
-    }
-    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
-        return Ok(false);
-    };
-    pairs.sort_unstable_by(|a, b| form_pair_cmp(a, b));
-    pairs.dedup_by(|a, b| form_pair_cmp(a, b).is_eq());
-    let mut signed = Vec::with_capacity(body.len());
-    for pair in pairs {
-        let (name, value) = form_pair(pair);
-        signed.extend(form_bytes(name).flatten());
-        signed.extend(form_bytes(value).flatten());
-    }
-    Ok(twilio_tag_matches(
-        key,
-        tag.bytes(),
-        url.then(&signed).parts(),
-        alternate_origin,
-    ))
+        let Some(tag) = Tag::decode(presented.trim_ascii()) else {
+            return Ok(false);
+        };
+        let pair_at = |span: &(usize, usize)| &body[span.0..span.1];
+        spans.sort_unstable_by(|a, b| form_pair_cmp(pair_at(a), pair_at(b)));
+        spans.dedup_by(|a, b| form_pair_cmp(pair_at(a), pair_at(b)).is_eq());
+        for span in spans.iter() {
+            let (name, value) = form_pair(pair_at(span));
+            signed.extend(form_bytes(name).flatten());
+            signed.extend(form_bytes(value).flatten());
+        }
+        let matched = twilio_tag_matches(
+            key,
+            tag.bytes(),
+            url.then(signed.as_slice()).parts(),
+            alternate_origin,
+        );
+        scratch.trim();
+        Ok(matched)
+    })
 }
 
 /// One form pair's raw name and value: split at the first `=`; no `=` = an empty value.
@@ -398,16 +414,6 @@ pub(crate) fn standard_webhooks_key(secret: &[u8]) -> Option<Zeroizing<Vec<u8>>>
         .filter(|k| !k.is_empty())
 }
 
-fn standard_webhooks_signed(id: &[u8], timestamp: &[u8], body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(id.len() + timestamp.len() + body.len() + 2);
-    out.extend_from_slice(id);
-    out.push(b'.');
-    out.extend_from_slice(timestamp);
-    out.push(b'.');
-    out.extend_from_slice(body);
-    out
-}
-
 /// The expected HMAC-SHA256 tag of one message under `key` (the decoded secret), in a buffer that is
 /// wiped on drop: the contract SDK's wiped HMAC, not `ring::hmac::Key`, whose key schedule is freed
 /// unwiped. The signed message is the request's own id, timestamp and body, none of it auth
@@ -418,8 +424,18 @@ pub(crate) fn standard_webhooks_expected(
     timestamp: &[u8],
     body: &[u8],
 ) -> Zeroizing<[u8; 32]> {
-    let signed = standard_webhooks_signed(id, timestamp, body);
-    busbar_contract::abi::sdk::hmac::hmac_sha256(key, &signed)
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.reset();
+        let signed = &mut scratch.signed;
+        signed.extend_from_slice(id);
+        signed.push(b'.');
+        signed.extend_from_slice(timestamp);
+        signed.push(b'.');
+        signed.extend_from_slice(body);
+        let tag = busbar_contract::abi::sdk::hmac::hmac_sha256(key, signed.as_slice());
+        scratch.trim();
+        tag
+    })
 }
 
 /// Why a Standard Webhooks message did not verify.
