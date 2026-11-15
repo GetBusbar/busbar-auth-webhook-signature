@@ -239,4 +239,10 @@ allow-git = [
     # busbar-contract's YAML patches (the root [patch.crates-io] rows), as busbar core's deny.toml allows them.
     "https://github.com/MattJackson/serde-saphyr",
     "https://github.com/MattJackson/granit-parser",
+    "https://github.com/MattJackson/olpc-cjson",
+    "https://github.com/MattJackson/sonic-rs",
+    "https://github.com/MattJackson/fs_extra",
+    "https://github.com/MattJackson/dunce",
+    "https://github.com/MattJackson/jobserver-rs",
+    "https://github.com/MattJackson/aws-lc-sys",
 ]
