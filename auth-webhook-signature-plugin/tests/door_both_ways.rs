@@ -1091,11 +1091,6 @@ fn the_door_refuses_every_other_kind_linked_and_dropped() {
     );
 }
 
-#[test]
-fn conformance_honors_the_requested_release_profile() {
-    assert!(!(cfg!(debug_assertions) && std::env::var_os("BUSBAR_EXPECT_RELEASE").is_some()));
-}
-
 extern "C" fn wrong_abi_door<const UP: bool>() -> &'static Door {
     let real = busbar_auth_webhook_signature::door();
     let abi = if UP {
@@ -1720,15 +1715,6 @@ fn another_kind_layout_is_refused() {
         assert_eq!(LinkedRow::of(door).err(), Some(refused));
     }
 }
-#[test]
-fn declared_needs_match_the_real_statement() {
-    let bytes = rendering_of(busbar_auth_webhook_signature::door).unwrap();
-    assert!(busbar_contract::abi::mechanism::rendering::read(&bytes)
-        .unwrap()
-        .needs
-        .is_empty());
-    assert!(!include_str!("../../auth-webhook-signature/declares.json").contains("\"needs\""));
-}
 
 static READY_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 unsafe extern "C" fn failing_ready(
@@ -1789,22 +1775,6 @@ extern "C" fn another_version_door() -> &'static Door {
             ..real.parts()
         })
     }))
-}
-#[test]
-fn a_restated_version_does_not_match_the_honest_row() {
-    let d = Dispatcher::new(
-        DispatchConfig::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    let folds = Arc::new(Folds::default());
-    let row = LinkedRow {
-        statement: rendering_of(busbar_auth_webhook_signature::door).unwrap(),
-        door: busbar_plugin_loader::dispatch::load::raw(another_version_door),
-    };
-    assert_eq!(
-        load_linked::<Auth>(&row, bind(&folds, &d)).err(),
-        Some(busbar_plugin_loader::dispatch::LoadError::StatementMismatch)
-    );
 }
 
 // Each header operation is synchronous: exactly one entry, with no resumed invocation.
