@@ -26,6 +26,7 @@ Configured under the `webhook-signature` module name. Settings are one JSON obje
 | `origin` | `twilio`, required | the scheme and authority the sender requested, exactly as configured at the sender (e.g. `wss://edge.example.com`); no path, query or fragment. The signed URL is this plus the received path and query. A signature over the same URL with the scheme's default port added or removed (`:443` for `https`/`wss`, `:80` for `http`/`ws`) also verifies. |
 | `tolerance_secs` | `standard-webhooks` | allowed distance between `webhook-timestamp` and now, either direction (default 300) |
 | `subject` | both, optional | the identity a verified request is attributed to (default `webhook-signature:<variant>`) |
+| `signing_secret` | both, required | the shared signing secret, as a secret reference (see Secret) |
 
 The default subject is shared by instances of the same variant. Set an explicit, distinct subject
 when deliveries from different configured receivers must be attributed to different identities.
@@ -43,21 +44,21 @@ Variants:
 ### Secret
 
 The signing secret (for `twilio` the account auth token, for `standard-webhooks` the base64 `whsec_`
-secret) arrives through the secret kind as the Statement's `signing_secret` reference. Surrounding ASCII
-whitespace is trimmed first (then `whsec_` is stripped); a secret empty after that is refused at open and refresh. A refused
-refresh reports failure and leaves the last accepted pair of settings and secret intact. It is
+secret) is the settings' `signing_secret`, a secret reference core resolves for the plugin (`D_SECRET_PATH`); a 1.5 bag held it as a literal string, which `open` reads and hands back with `CORE_CFG(LIFT)` so core files it as a secret. Surrounding ASCII
+whitespace is trimmed first (then `whsec_` is stripped); a secret empty after that is refused at open. A reload is a new open: a rotated secret is a new instance, and a refused
+open leaves the instance that was serving in place. It is
 never logged or echoed.
 
 ### Verdicts
 
-* none of the variant's headers present: pass (not this plugin's credential; a claim whose only
+* none of the variant's headers present: `NOT_MINE` (not this plugin's credential; a chain whose only
   alternative is this one is then refused);
 * a signature that verifies (and, for `standard-webhooks`, a timestamp inside the tolerance): identity
   (the `subject`);
 * anything else, including a partial header set, or a request whose signature covers a body (every
   `standard-webhooks` delivery, every `twilio` request other than GET or HEAD) that the host did not
   lend: reject. The client sees one opaque reject. The reject names a short `reason` word (`stale`,
-  `bad-timestamp`, `bad-signature`, `partial-headers`, `no-body`, `twilio-mismatch`,
+  `bad-timestamp`, `bad-signature`, `partial-headers`, `twilio-mismatch`,
   `body-digest-mismatch`, `bad-form-body`, `too-many-form-pairs`, `get-with-body`), which the host
   writes to the operator's logs; the plugin log also records it at info with
   `module = "webhook-signature"`, the variant and the escaped configured subject. Neither ever

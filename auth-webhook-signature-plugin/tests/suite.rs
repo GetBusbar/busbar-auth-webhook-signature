@@ -1,0 +1,616 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The `webhook-signature` plugin through the SDK's auth suite and `migrate` suite (IF §14), on the safe
+//! test host: the generic cases (describe, open, close, the entry guard, zeroize) plus these verify
+//! cases, on the plugin's own `PLUGIN` and, in CI, its release cdylib through admit
+//! (`BUSBAR_PLUGIN_CDYLIB`). No `unsafe`, no raw door.
+//!
+//! These replace the old door tests (`door_both_ways`, `door_statement_refusals`, the two conformance
+//! vector files). The published Twilio and Standard Webhooks vectors are kept as table rows; the other
+//! fixtures are signed here with `ring`, independently of the code under test. A rotated secret is a new
+//! `open`, so rotation is two suite runs, each refusing the other's signatures.
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use busbar_auth_webhook_signature::PLUGIN;
+use busbar_plugin_abi::auth::BAD_CREDENTIAL;
+use busbar_plugin_abi::fail::refused::R_CONFIG;
+use busbar_plugin_abi::records::core_cfg;
+use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_test::suites::{self, AuthCase, AuthIn, Expect, MigrateExpect};
+use busbar_plugin_test::FakeNeeds;
+use ring::{digest, hmac};
+
+/// The signing secret's position, as the operator writes a reference there.
+const SECRET_PATH: &str = "/signing_secret";
+
+fn line<'a>(name: &'a str, value: &'a str) -> Pair<'a> {
+    Pair {
+        name: Str::new(name),
+        value: Bytes::new(value.as_bytes()),
+    }
+}
+
+/// A request with `lines` and `body`, at `now_s`.
+fn request<'a>(
+    method: &'a str,
+    path: &'a str,
+    query: &'a str,
+    lines: &'a [Pair<'a>],
+    body: &'a [u8],
+    now_s: u64,
+) -> AuthIn<'a> {
+    AuthIn {
+        method,
+        path,
+        query,
+        authority: "edge.example.com",
+        headers: lines,
+        peer: "203.0.113.9:4000",
+        tls_peer_cert: &[],
+        body,
+        now_s,
+    }
+}
+
+fn needs_with(secret: &[u8]) -> FakeNeeds {
+    let mut needs = FakeNeeds::new();
+    needs.secret(SECRET_PATH, secret);
+    needs
+}
+
+// ---- twilio ----
+
+const TOKEN: &str = "twilio-auth-token";
+const TWILIO: &[u8] =
+    br#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"env":"TWILIO_AUTH_TOKEN"}}"#;
+const PATH: &str = "/twilio/inbound";
+const QUERY: &str = "tenant=acme";
+const SIGNED_URL: &str = "wss://edge.example.com/twilio/inbound?tenant=acme";
+
+/// Twilio's signature of `url` and the sorted, distinct `params`, base64.
+fn twilio_sign(secret: &str, url: &str, params: &[(&str, &str)]) -> String {
+    let mut signed = url.to_string();
+    for (name, value) in params {
+        signed.push_str(name);
+        signed.push_str(value);
+    }
+    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret.as_bytes());
+    STANDARD.encode(hmac::sign(&key, signed.as_bytes()).as_ref())
+}
+
+fn sha256_hex(body: &[u8]) -> String {
+    digest::digest(&digest::SHA256, body)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+fn twilio_requests_are_identified_or_refused() {
+    const IDENTITY: &str = "webhook-signature:twilio";
+    let get_sig = twilio_sign(TOKEN, SIGNED_URL, &[]);
+    let other_url_sig = twilio_sign(
+        TOKEN,
+        "wss://edge.example.com/twilio/other?tenant=acme",
+        &[],
+    );
+    let wrong_token_sig = twilio_sign("not-the-token", SIGNED_URL, &[]);
+    let toggled_sig = twilio_sign(
+        TOKEN,
+        "wss://edge.example.com:443/twilio/inbound?tenant=acme",
+        &[],
+    );
+    let wrong_port_sig = twilio_sign(
+        TOKEN,
+        "wss://edge.example.com:80/twilio/inbound?tenant=acme",
+        &[],
+    );
+    let padded_sig = format!(" \t{get_sig}\t ");
+
+    let form: &[u8] = b"To=%2B18005551212&From=%2B1+234&CallSid=CA1&CallSid=CA1";
+    let form_sig = twilio_sign(
+        TOKEN,
+        SIGNED_URL,
+        &[
+            ("CallSid", "CA1"),
+            ("From", "+1 234"),
+            ("To", "+18005551212"),
+        ],
+    );
+    let tampered_form: &[u8] = b"To=%2B18005551212&From=%2B1+235&CallSid=CA1";
+
+    let json: &[u8] = br#"{"property": "value", "boolean": true}"#;
+    let json_query = format!("tenant=acme&bodySHA256={}", sha256_hex(json));
+    let json_url = format!("wss://edge.example.com/twilio/inbound?{json_query}");
+    let json_sig = twilio_sign(TOKEN, &json_url, &[]);
+    let other_json: &[u8] = br#"{"property": "other"}"#;
+
+    let bad_form: &[u8] = b"a=%zz";
+
+    let l_get = [line("x-twilio-signature", &get_sig)];
+    let l_other_url = [line("x-twilio-signature", &other_url_sig)];
+    let l_wrong_token = [line("x-twilio-signature", &wrong_token_sig)];
+    let l_toggled = [line("x-twilio-signature", &toggled_sig)];
+    let l_wrong_port = [line("x-twilio-signature", &wrong_port_sig)];
+    let l_padded = [line("x-twilio-signature", &padded_sig)];
+    let l_form = [line("x-twilio-signature", &form_sig)];
+    let l_json = [line("x-twilio-signature", &json_sig)];
+    let l_not_base64 = [line("x-twilio-signature", "not base64!")];
+    let l_empty = [line("x-twilio-signature", "")];
+    let l_other_variant = [line("webhook-id", "msg_1")];
+    let l_unrelated = [line("authorization", "Bearer something")];
+
+    let cases = [
+        // A GET signs the URL alone.
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_get, b"", 0),
+            expect: Expect::Subject(IDENTITY),
+        },
+        AuthCase {
+            req: request("HEAD", PATH, QUERY, &l_get, b"", 0),
+            expect: Expect::Subject(IDENTITY),
+        },
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_padded, b"", 0),
+            expect: Expect::Subject(IDENTITY),
+        },
+        // The scheme's default port added is the other spelling Twilio's validators accept; another is not.
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_toggled, b"", 0),
+            expect: Expect::Subject(IDENTITY),
+        },
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_wrong_port, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        // A signature replayed on another URL, or made with another token, is refused.
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_other_url, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_wrong_token, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request("GET", "/twilio/other", QUERY, &l_get, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_not_base64, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_empty, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        // A GET or HEAD carrying a body is refused.
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_get, b"x=1", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        // A form POST signs the URL and its sorted, distinct parameters.
+        AuthCase {
+            req: request("POST", PATH, QUERY, &l_form, form, 0),
+            expect: Expect::Subject(IDENTITY),
+        },
+        AuthCase {
+            req: request("POST", PATH, QUERY, &l_form, tampered_form, 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request("POST", PATH, QUERY, &l_form, bad_form, 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        // A JSON POST is bound by the bodySHA256 its signed URL carries.
+        AuthCase {
+            req: request("POST", PATH, &json_query, &l_json, json, 0),
+            expect: Expect::Subject(IDENTITY),
+        },
+        AuthCase {
+            req: request("POST", PATH, &json_query, &l_json, other_json, 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        // No signature of this variant presented: not this plugin's.
+        AuthCase {
+            req: request("GET", PATH, QUERY, &[], b"", 0),
+            expect: Expect::NotMine,
+        },
+        AuthCase {
+            req: request("POST", PATH, QUERY, &l_other_variant, form, 0),
+            expect: Expect::NotMine,
+        },
+        AuthCase {
+            req: request("POST", PATH, QUERY, &l_unrelated, form, 0),
+            expect: Expect::NotMine,
+        },
+    ];
+    suites::auth(&PLUGIN, TWILIO, needs_with(TOKEN.as_bytes()), &cases);
+}
+
+/// Twilio's published request-validation example (its docs and every official helper library's tests):
+/// auth token `12345`, this URL, these POST parameters, and the signature Twilio publishes for them.
+#[test]
+fn twilios_published_vector_verifies_as_a_signed_form_post() {
+    const SETTINGS: &[u8] =
+        br#"{"variant":"twilio","origin":"https://mycompany.com","signing_secret":{"env":"TWILIO_AUTH_TOKEN"}}"#;
+    const PUBLISHED: &str = "0/KCTR6DLpKmkAf8muzZqo1nDgQ=";
+    let body: &[u8] = b"To=%2B18005551212&From=%2B12349013030&Digits=1234&Caller=%2B12349013030&CallSid=CA1234567890ABCDE";
+    let signed = [line("x-twilio-signature", PUBLISHED)];
+    let tampered = [line("x-twilio-signature", "AAAAAAAAAAAAAAAAAAAAAAAAAAA=")];
+    let cases = [
+        AuthCase {
+            req: request("POST", "/myapp.php", "foo=1&bar=2", &signed, body, 0),
+            expect: Expect::Subject("webhook-signature:twilio"),
+        },
+        AuthCase {
+            req: request("POST", "/myapp.php", "foo=1&bar=2", &tampered, body, 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+    ];
+    suites::auth(&PLUGIN, SETTINGS, needs_with(b"12345"), &cases);
+}
+
+/// A rotated secret is a new `open`: the new token's signature is accepted and the old one's refused.
+#[test]
+fn a_rotated_secret_accepts_its_signatures_and_refuses_the_old() {
+    let old = twilio_sign(TOKEN, SIGNED_URL, &[]);
+    let new = twilio_sign("the-rotated-token", SIGNED_URL, &[]);
+    let l_old = [line("x-twilio-signature", &old)];
+    let l_new = [line("x-twilio-signature", &new)];
+    let cases = [
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_new, b"", 0),
+            expect: Expect::Subject("webhook-signature:twilio"),
+        },
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_old, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+    ];
+    suites::auth(&PLUGIN, TWILIO, needs_with(b"the-rotated-token"), &cases);
+}
+
+// ---- standard-webhooks ----
+
+/// The published Standard Webhooks sample: its secret, message id, timestamp, body and signature.
+const SW_SECRET: &[u8] = b"whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+const SW_ID: &str = "msg_p5jXN8AQM9LWM0D4loKWxJek";
+const SW_TS: &str = "1614265330";
+const SW_NOW: u64 = 1_614_265_330;
+const SW_BODY: &[u8] = br#"{"test": 2432232314}"#;
+const SW_SIG: &str = "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=";
+const SW_SETTINGS: &[u8] = br#"{"variant":"standard-webhooks","subject":"conformance-sender","signing_secret":{"env":"WEBHOOK_SECRET"}}"#;
+
+#[test]
+fn standard_webhooks_deliveries_are_identified_or_refused() {
+    const SENDER: &str = "conformance-sender";
+    let all = [
+        line("webhook-id", SW_ID),
+        line("webhook-timestamp", SW_TS),
+        line("webhook-signature", SW_SIG),
+    ];
+    let listed_sig = format!(" \tv1,AAAA v2,{} {SW_SIG} v1,not-base64!\t ", &SW_SIG[3..]);
+    let listed = [
+        line("webhook-id", SW_ID),
+        line("webhook-timestamp", SW_TS),
+        line("webhook-signature", &listed_sig),
+    ];
+    let padded = [
+        line("webhook-id", SW_ID),
+        line("webhook-timestamp", " \t1614265330\t "),
+        line("webhook-signature", SW_SIG),
+    ];
+    let other_sig = [
+        line("webhook-id", SW_ID),
+        line("webhook-timestamp", SW_TS),
+        line(
+            "webhook-signature",
+            "v1,Ceo5qEr07ixe2NLpvHk3FH9bwy/WavXrAFQ/9tdO6mc=",
+        ),
+    ];
+    let only_v2 = [
+        line("webhook-id", SW_ID),
+        line("webhook-timestamp", SW_TS),
+        line(
+            "webhook-signature",
+            "v2,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=",
+        ),
+    ];
+    let other_id = [
+        line("webhook-id", "msg_other"),
+        line("webhook-timestamp", SW_TS),
+        line("webhook-signature", SW_SIG),
+    ];
+    let soon = [
+        line("webhook-id", SW_ID),
+        line("webhook-timestamp", "soon"),
+        line("webhook-signature", SW_SIG),
+    ];
+    let no_signature = [line("webhook-id", SW_ID), line("webhook-timestamp", SW_TS)];
+    let signature_only = [line("webhook-signature", SW_SIG)];
+    let twilio_only = [line("x-twilio-signature", "AAAAAAAAAAAAAAAAAAAAAAAAAAA=")];
+
+    let cases = [
+        AuthCase {
+            req: request("POST", "/v1/webhooks/inbound", "", &all, SW_BODY, SW_NOW),
+            expect: Expect::Subject(SENDER),
+        },
+        // Within the five-minute tolerance, either direction.
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &all,
+                SW_BODY,
+                SW_NOW + 300,
+            ),
+            expect: Expect::Subject(SENDER),
+        },
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &all,
+                SW_BODY,
+                SW_NOW - 300,
+            ),
+            expect: Expect::Subject(SENDER),
+        },
+        // Any one v1 entry of the list may match; junk and other versions are skipped.
+        AuthCase {
+            req: request("POST", "/v1/webhooks/inbound", "", &listed, SW_BODY, SW_NOW),
+            expect: Expect::Subject(SENDER),
+        },
+        AuthCase {
+            req: request("POST", "/v1/webhooks/inbound", "", &padded, SW_BODY, SW_NOW),
+            expect: Expect::Subject(SENDER),
+        },
+        // Refused: another signature, only another version, another id, a changed body, a stale or
+        // future timestamp, a timestamp that is no count of seconds.
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &other_sig,
+                SW_BODY,
+                SW_NOW,
+            ),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &only_v2,
+                SW_BODY,
+                SW_NOW,
+            ),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &other_id,
+                SW_BODY,
+                SW_NOW,
+            ),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &all,
+                br#"{"test": 1}"#,
+                SW_NOW,
+            ),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request("POST", "/v1/webhooks/inbound", "", &all, b"", SW_NOW),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &all,
+                SW_BODY,
+                SW_NOW + 301,
+            ),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &all,
+                SW_BODY,
+                SW_NOW - 301,
+            ),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request("POST", "/v1/webhooks/inbound", "", &soon, SW_BODY, SW_NOW),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        // Some but not all three headers: a refused attempt, never a pass.
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &no_signature,
+                SW_BODY,
+                SW_NOW,
+            ),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &signature_only,
+                SW_BODY,
+                SW_NOW,
+            ),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        // None of them, or another variant's: not this plugin's.
+        AuthCase {
+            req: request("POST", "/v1/webhooks/inbound", "", &[], SW_BODY, SW_NOW),
+            expect: Expect::NotMine,
+        },
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &twilio_only,
+                SW_BODY,
+                SW_NOW,
+            ),
+            expect: Expect::NotMine,
+        },
+    ];
+    suites::auth(&PLUGIN, SW_SETTINGS, needs_with(SW_SECRET), &cases);
+}
+
+/// The same secret, with or without its `whsec_` prefix and surrounding whitespace, is one key; and a
+/// zero tolerance accepts only the exact second.
+#[test]
+fn the_secret_prefix_and_the_configured_tolerance() {
+    let all = [
+        line("webhook-id", SW_ID),
+        line("webhook-timestamp", SW_TS),
+        line("webhook-signature", SW_SIG),
+    ];
+    let cases = [AuthCase {
+        req: request("POST", "/v1/webhooks/inbound", "", &all, SW_BODY, SW_NOW),
+        expect: Expect::Subject("conformance-sender"),
+    }];
+    suites::auth(
+        &PLUGIN,
+        SW_SETTINGS,
+        needs_with(b" MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw\n"),
+        &cases,
+    );
+
+    const ZERO: &[u8] = br#"{"variant":"standard-webhooks","tolerance_secs":0,"signing_secret":{"env":"WEBHOOK_SECRET"}}"#;
+    let cases = [
+        AuthCase {
+            req: request("POST", "/v1/webhooks/inbound", "", &all, SW_BODY, SW_NOW),
+            expect: Expect::Subject("webhook-signature:standard-webhooks"),
+        },
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &all,
+                SW_BODY,
+                SW_NOW + 1,
+            ),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+    ];
+    suites::auth(&PLUGIN, ZERO, needs_with(SW_SECRET), &cases);
+}
+
+// ---- settings: the migration of `open` ----
+
+/// A 1.5 bag held the signing secret as a literal string: `open` reads it, serves, and answers the same
+/// bag plus `CORE_CFG(LIFT)` for the secret's position, so core files it as a secret and writes a reference.
+#[test]
+fn a_literal_1_5_signing_secret_is_served_and_lifted() {
+    const BAG: &[u8] = br#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":"twilio-auth-token"}"#;
+    suites::migrate(
+        &PLUGIN,
+        BAG,
+        FakeNeeds::new(),
+        MigrateExpect::Settled {
+            config: Some(BAG),
+            core_cfg: &[(core_cfg::LIFT, "", br#""/signing_secret""#)],
+        },
+    );
+}
+
+/// A reference is the canonical shape: nothing is handed back.
+#[test]
+fn a_secret_reference_is_current_and_nothing_is_handed_back() {
+    suites::migrate(
+        &PLUGIN,
+        TWILIO,
+        needs_with(TOKEN.as_bytes()),
+        MigrateExpect::Settled {
+            config: None,
+            core_cfg: &[],
+        },
+    );
+    suites::migrate(
+        &PLUGIN,
+        SW_SETTINGS,
+        needs_with(SW_SECRET),
+        MigrateExpect::Settled {
+            config: None,
+            core_cfg: &[],
+        },
+    );
+}
+
+/// Settings in no shape this plugin takes are refused `R_CONFIG` (`open` writes nothing).
+#[test]
+fn settings_in_no_known_shape_are_refused() {
+    for bag in [
+        &b"{ not json"[..],
+        b"[]",
+        b"null",
+        br#"{"variant":"twilio","signing_secret":{"env":"X"}}"#,
+        br#"{"variant":"twilio","origin":"wss://edge.example.com/","signing_secret":{"env":"X"}}"#,
+        br#"{"variant":"standard-webhooks","origin":"https://x","signing_secret":{"env":"X"}}"#,
+        br#"{"variant":"standard-webhooks","tolerance_secs":-1,"signing_secret":{"env":"X"}}"#,
+        br#"{"variant":"stripe","signing_secret":{"env":"X"}}"#,
+        br#"{"variant":"standard-webhooks"}"#,
+        br#"{"variant":"standard-webhooks","signing_secret":""}"#,
+    ] {
+        suites::migrate(
+            &PLUGIN,
+            bag,
+            needs_with(SW_SECRET),
+            MigrateExpect::Refused(R_CONFIG),
+        );
+    }
+}
+
+/// A secret that is no key for its variant refuses the open: not base64 for `standard-webhooks`, blank
+/// for either.
+#[test]
+fn a_secret_that_is_no_key_refuses_the_open() {
+    for (bag, secret) in [
+        (SW_SETTINGS, &b"whsec_%%%"[..]),
+        (SW_SETTINGS, &b"   "[..]),
+        (TWILIO, &b""[..]),
+        (TWILIO, &b"\xff\xfe"[..]),
+    ] {
+        suites::migrate(
+            &PLUGIN,
+            bag,
+            needs_with(secret),
+            MigrateExpect::Refused(R_CONFIG),
+        );
+    }
+}

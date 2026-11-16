@@ -1,26 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE SIGNATURES THEMSELVES, as pure functions: what each variant signs, and the constant-time
-//! check of a presented signature against it. No ABI, no settings, no I/O. `standard-webhooks` is
-//! the contract SDK's wiped HMAC-SHA256, its tag compared with `busbar_contract::constant_time_eq`;
-//! `twilio` uses the SDK's wiped HMAC-SHA1 with an opaque credential, fed the signed string in
-//! parts, and compares the tag with `busbar_contract::constant_time_eq`.
+//! THE SIGNATURES THEMSELVES: what each variant signs, and the constant-time check of a presented
+//! signature against it. No settings and no I/O. The MACs are the host's (`HostExt::hmac`, IF §5.2:
+//! HMAC-SHA1 for `twilio`, HMAC-SHA256 for `standard-webhooks`), every tag compared with the host
+//! `Digest::ct_eq`. What each variant signs is built here, in per-thread reused buffers that only
+//! ever hold request data (never the key).
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use busbar_contract::abi::sdk::cred::Cred;
-use busbar_contract::abi::sdk::hmac::hmac_sha1;
-use busbar_contract::secure::{SecureArray, SecureVec};
+use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt};
 use percent_encoding::percent_decode;
 use std::cell::RefCell;
+use zeroize::Zeroizing;
 
 /// Per-thread reused working buffers of one signature judgment, so a request allocates none of them
-/// once its thread is warm: the signed bytes after the URL. The
-/// buffers only ever hold request data (never the key) and are emptied before every use.
+/// once its thread is warm. They only ever hold request data (never the key) and are emptied before
+/// every use.
 struct Scratch {
-    /// The bytes signed after the URL.
-    signed: Vec<u8>,
+    /// The signed message of the requested URL spelling.
+    message: Vec<u8>,
+    /// The signed message of the other accepted origin spelling.
+    alt: Vec<u8>,
     /// The decoded form parameters, each name then its value, in arrival order.
     decoded: Vec<u8>,
     /// Where each distinct parameter sits in `decoded`, in signing order.
@@ -51,7 +52,8 @@ const SCRATCH_KEEP: usize = 64 * 1024;
 thread_local! {
     static SCRATCH: RefCell<Scratch> = const {
         RefCell::new(Scratch {
-            signed: Vec::new(),
+            message: Vec::new(),
+            alt: Vec::new(),
             decoded: Vec::new(),
             spans: Vec::new(),
         })
@@ -60,120 +62,52 @@ thread_local! {
 
 impl Scratch {
     fn reset(&mut self) {
-        self.signed.clear();
+        self.message.clear();
+        self.alt.clear();
         self.decoded.clear();
         self.spans.clear();
     }
 
     /// Drop an outsized allocation a hostile request grew, keeping the common case's buffers.
     fn trim(&mut self) {
-        self.signed.shrink_to(SCRATCH_KEEP);
+        self.message.shrink_to(SCRATCH_KEEP);
+        self.alt.shrink_to(SCRATCH_KEEP);
         self.decoded.shrink_to(SCRATCH_KEEP);
         self.spans.shrink_to(SCRATCH_KEEP);
     }
 }
 
-/// The parameters in the order a `twilio` signature signs them, as Twilio's reference validators
-/// build it: the DISTINCT names sorted, and under each name its DISTINCT values sorted (a repeated
-/// identical `name=value` pair is signed once).
-#[cfg(test)]
-fn twilio_pairs(params: &[(Vec<u8>, Vec<u8>)]) -> Vec<(&[u8], &[u8])> {
-    let mut pairs: Vec<(&[u8], &[u8])> = params
-        .iter()
-        .map(|(n, v)| (n.as_slice(), v.as_slice()))
-        .collect();
-    pairs.sort();
-    pairs.dedup();
-    pairs
+/// The URL a `twilio` signature covers: the configured `origin`, then the received path, then `?query`
+/// when the request had one, byte for byte.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Url<'a> {
+    /// `scheme://authority` as configured.
+    pub origin: &'a [u8],
+    /// The path, raw as received.
+    pub path: &'a [u8],
+    /// The query without `?`; `None` = the request had none.
+    pub query: Option<&'a [u8]>,
 }
 
-#[cfg(test)]
-fn twilio_parts<'a>(url: &'a [u8], params: &'a [(Vec<u8>, Vec<u8>)]) -> Vec<&'a [u8]> {
-    let pairs = twilio_pairs(params);
-    let mut parts = Vec::with_capacity(1 + pairs.len() * 2);
-    parts.push(url);
-    for (name, value) in pairs {
-        parts.push(name);
-        parts.push(value);
-    }
-    parts
-}
-
-/// The most parts a `twilio` signed string is fed to the HMAC in: the origin, the path, `?` and
-/// the query, then the decoded form parameters as one part.
-const MAX_SIGNED_PARTS: usize = 5;
-
-/// A `twilio` signed string as the borrowed parts whose concatenation it is: `origin`, the received
-/// path, `?query` when the request had one, and (for a form POST) the decoded parameters. The URL is
-/// never assembled: the HMAC is fed the parts, and the other accepted URL spelling only swaps the
-/// first part (the origin).
-#[derive(Clone, Copy)]
-pub(crate) struct SignedParts<'a> {
-    parts: [&'a [u8]; MAX_SIGNED_PARTS],
-    len: usize,
-}
-
-impl<'a> SignedParts<'a> {
-    /// The URL the sender requested: `origin`, the received path, and `?query` when the request had
-    /// one.
-    #[must_use]
-    pub(crate) fn url(origin: &'a [u8], path: &'a [u8], query: Option<&'a [u8]>) -> Self {
-        match query {
-            Some(q) => SignedParts {
-                parts: [origin, path, b"?", q, b""],
-                len: 4,
-            },
-            None => SignedParts {
-                parts: [origin, path, b"", b"", b""],
-                len: 2,
-            },
-        }
-    }
-
-    /// The signed string's parts, in order.
-    fn parts(&mut self) -> &mut [&'a [u8]] {
-        &mut self.parts[..self.len]
-    }
-
-    /// These parts followed by `last`: a URL's parts never fill every slot.
-    fn then(mut self, last: &'a [u8]) -> Self {
-        self.parts[self.len] = last;
-        self.len += 1;
-        self
+/// Append `origin`, the path and `?query` to `out`.
+fn put_url(out: &mut Vec<u8>, origin: &[u8], path: &[u8], query: Option<&[u8]>) {
+    out.extend_from_slice(origin);
+    out.extend_from_slice(path);
+    if let Some(query) = query {
+        out.push(b'?');
+        out.extend_from_slice(query);
     }
 }
 
-/// Judge both accepted URL spellings with one decode and one parameter ordering. Both MACs are
-/// compared when an alternate exists, regardless of which one matches.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn twilio_verify_either_cred(
-    key: &Cred,
-    url: &[u8],
-    alternate: Option<&[u8]>,
-    params: &[(Vec<u8>, Vec<u8>)],
-    presented: &[u8],
-) -> bool {
-    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
-        return false;
-    };
-    twilio_tag_matches(key, tag.bytes(), &mut twilio_parts(url, params), alternate)
-}
-
-/// [`twilio_verify_either_cred`] for a request with no signed parameters (a GET or HEAD, or a POST
-/// whose URL binds the body by `bodySHA256`): `url` is the requested URL, and `alternate_origin` the
-/// other accepted spelling of its origin. Both MACs are compared when an alternate exists.
-#[must_use]
-pub(crate) fn twilio_verify_url<'a>(
-    key: &Cred,
-    mut url: SignedParts<'a>,
-    alternate_origin: Option<&'a [u8]>,
-    presented: &[u8],
-) -> bool {
-    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
-        return false;
-    };
-    twilio_tag_matches(key, tag.bytes(), url.parts(), alternate_origin)
+/// What judging a `twilio` request came to, short of a host crypto failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Judged {
+    /// The presented signature is the request's.
+    Match,
+    /// The presented signature is not (or is not a signature at all).
+    NoMatch,
+    /// The form body was refused before any signature was judged.
+    Form(FormRefusal),
 }
 
 /// The longest decoded tag a presented signature is judged as: the HMAC-SHA1 (20 bytes) and
@@ -214,30 +148,85 @@ impl Tag {
 
 impl Drop for Tag {
     fn drop(&mut self) {
-        // A plain fill, kept by black_box (as busbar_contract::secure's hot wipes are): only the
-        // decoded prefix ever held tag bytes.
+        // A plain fill, kept by black_box: only the decoded prefix ever held tag bytes.
         self.buf[..self.len].fill(0);
         std::hint::black_box(&self.buf[..self.len]);
     }
 }
 
-/// Whether `tag` is the HMAC-SHA1 of `parts` under `key`, or of `parts` with its first part
-/// replaced by `alternate`. Both MACs are compared when an alternate exists.
-#[must_use]
-fn twilio_tag_matches<'a>(
-    key: &Cred,
-    tag: &[u8],
-    parts: &mut [&'a [u8]],
-    alternate: Option<&'a [u8]>,
-) -> bool {
-    let expected = hmac_sha1(key, parts);
-    let mut matched = busbar_contract::constant_time_eq(&expected[..], tag);
-    if let Some(alternate) = alternate {
-        parts[0] = alternate;
-        let expected = hmac_sha1(key, parts);
-        matched |= busbar_contract::constant_time_eq(&expected[..], tag);
+/// Build the `twilio` signed message of `url` (and, for a form POST, the decoded parameters) into
+/// `scratch.message`: the URL, then each distinct parameter's name and value, sorted.
+fn build_twilio_message(scratch: &mut Scratch, url: &Url<'_>, form: Option<&[u8]>) {
+    let Scratch {
+        message,
+        decoded,
+        spans,
+        ..
+    } = scratch;
+    put_url(message, url.origin, url.path, url.query);
+    if let Some(body) = form {
+        twilio_form_pairs(body, decoded, spans);
+        for span in spans.iter() {
+            let (name, value) = pair(decoded, span);
+            message.extend_from_slice(name);
+            message.extend_from_slice(value);
+        }
     }
-    matched
+}
+
+/// Whether `presented` is the HMAC-SHA1 (base64, as Twilio presents it) of `url` and, for a form POST,
+/// of the sorted form `body`, under `key`; or of the same message with the origin replaced by
+/// `alternate_origin` (the other spelling Twilio's reference validators accept). Both MACs are compared
+/// when an alternate exists, whichever matches.
+///
+/// # Errors
+/// The host's crypto failed (never a verdict).
+pub(crate) fn twilio_verify(
+    h: &Host,
+    key: &[u8],
+    url: &Url<'_>,
+    alternate_origin: Option<&[u8]>,
+    form: Option<&[u8]>,
+    presented: &[u8],
+) -> Result<Judged, CryptoErr> {
+    if let Some(body) = form {
+        if let Err(refusal) = twilio_form_check(body) {
+            return Ok(Judged::Form(refusal));
+        }
+    }
+    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
+        return Ok(Judged::NoMatch);
+    };
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.reset();
+        build_twilio_message(scratch, url, form);
+        let judged = twilio_tags(h, key, scratch, url, alternate_origin, tag.bytes());
+        scratch.trim();
+        judged
+    })
+}
+
+/// The MAC comparison of [`twilio_verify`] over the message already built.
+fn twilio_tags(
+    h: &Host,
+    key: &[u8],
+    scratch: &mut Scratch,
+    url: &Url<'_>,
+    alternate_origin: Option<&[u8]>,
+    tag: &[u8],
+) -> Result<Judged, CryptoErr> {
+    let mut matched = h.hmac(Hash::Sha1, key, &scratch.message)?.ct_eq(tag);
+    if let Some(alternate) = alternate_origin {
+        let Scratch { message, alt, .. } = scratch;
+        alt.extend_from_slice(alternate);
+        alt.extend_from_slice(&message[url.origin.len()..]);
+        matched |= h.hmac(Hash::Sha1, key, alt)?.ct_eq(tag);
+    }
+    Ok(if matched {
+        Judged::Match
+    } else {
+        Judged::NoMatch
+    })
 }
 
 /// The most non-empty `name=value` pairs a `twilio` form body may carry: far above the few dozen
@@ -254,58 +243,6 @@ pub enum FormRefusal {
     Malformed,
     /// More than [`MAX_FORM_PAIRS`] non-empty pairs.
     TooManyPairs,
-}
-
-/// [`twilio_verify_either_cred`] over a form `body`'s parameters ([`twilio_form_pairs`]): the body's
-/// pairs are counted first, and one over [`MAX_FORM_PAIRS`] is refused before anything is decoded.
-/// `Err` = refused before the signature is judged (see [`FormRefusal`]).
-#[cfg(test)]
-pub(crate) fn twilio_form_verify_either_cred(
-    key: &Cred,
-    url: &[u8],
-    alternate: Option<&[u8]>,
-    body: &[u8],
-    presented: &[u8],
-) -> Result<bool, FormRefusal> {
-    twilio_form_verify(
-        key,
-        SignedParts::url(url, b"", None),
-        alternate,
-        body,
-        presented,
-    )
-}
-
-/// [`twilio_form_verify_either_cred`] over the requested URL's parts (see [`SignedParts`]) and the
-/// other accepted spelling of its origin.
-pub(crate) fn twilio_form_verify(
-    key: &Cred,
-    url: SignedParts<'_>,
-    alternate_origin: Option<&[u8]>,
-    body: &[u8],
-    presented: &[u8],
-) -> Result<bool, FormRefusal> {
-    twilio_form_check(body)?;
-    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
-        return Ok(false);
-    };
-    Ok(SCRATCH.with_borrow_mut(|scratch| {
-        scratch.reset();
-        twilio_form_pairs(body, scratch);
-        for span in &scratch.spans {
-            let (name, value) = pair(&scratch.decoded, span);
-            scratch.signed.extend_from_slice(name);
-            scratch.signed.extend_from_slice(value);
-        }
-        let matched = twilio_tag_matches(
-            key,
-            tag.bytes(),
-            url.then(scratch.signed.as_slice()).parts(),
-            alternate_origin,
-        );
-        scratch.trim();
-        matched
-    }))
 }
 
 /// Refuse a `twilio` form `body` before anything is decoded: more than [`MAX_FORM_PAIRS`] non-empty
@@ -329,18 +266,15 @@ fn twilio_form_check(body: &[u8]) -> Result<(), FormRefusal> {
 /// A checked `twilio` form `body`'s parameters, decoded by `form_urlencoded` (`+` is a space) into
 /// the scratch's own buffers, in the order they are signed: sorted by name then value, a repeated
 /// identical pair once.
-fn twilio_form_pairs(body: &[u8], scratch: &mut Scratch) {
+fn twilio_form_pairs(body: &[u8], decoded: &mut Vec<u8>, spans: &mut Vec<Span>) {
     for (name, value) in form_urlencoded::parse(body) {
-        let at = scratch.decoded.len();
-        scratch.decoded.extend_from_slice(name.as_bytes());
-        scratch.decoded.extend_from_slice(value.as_bytes());
+        let at = decoded.len();
+        decoded.extend_from_slice(name.as_bytes());
+        decoded.extend_from_slice(value.as_bytes());
         let probe = (name.as_bytes(), value.as_bytes());
-        match scratch
-            .spans
-            .binary_search_by(|span| pair(&scratch.decoded, span).cmp(&probe))
-        {
-            Ok(_) => scratch.decoded.truncate(at),
-            Err(place) => scratch.spans.insert(
+        match spans.binary_search_by(|span| pair(decoded, span).cmp(&probe)) {
+            Ok(_) => decoded.truncate(at),
+            Err(place) => spans.insert(
                 place,
                 Span {
                     at,
@@ -377,56 +311,32 @@ pub fn query_param<'q>(query: &'q [u8], name: &[u8]) -> Option<&'q [u8]> {
 /// Whether `expected_hex` (from `bodySHA256`) is the SHA-256 of `body`, hex (either case). Not a
 /// secret comparison: the digest of the body is public, and what authenticates it is the signature
 /// over the URL that carries it.
-#[must_use]
-pub fn body_sha256_matches(body: &[u8], expected_hex: &[u8]) -> bool {
-    // The plain digest, not the wiped one: neither the body nor its digest is secret, so the
-    // wiped helper's copy of the body (and its per-byte wipe) buys nothing here.
-    let digest = busbar_contract::abi::sdk::digest::sha256(body);
+///
+/// # Errors
+/// The host's crypto failed.
+pub fn body_sha256_matches(h: &Host, body: &[u8], expected_hex: &[u8]) -> Result<bool, CryptoErr> {
+    let digest = h.digest(Hash::Sha256, body)?;
     let hex = |n: u8| b"0123456789abcdef"[usize::from(n)];
-    expected_hex.len() == 64
+    Ok(expected_hex.len() == 64
         && digest
+            .as_slice()
             .iter()
             .flat_map(|b| [hex(b >> 4), hex(b & 0xf)])
             .zip(expected_hex)
-            .all(|(want, got)| want == got.to_ascii_lowercase())
+            .all(|(want, got)| want == got.to_ascii_lowercase()))
 }
 
 /// The signing key of a Standard Webhooks secret: base64, with an optional `whsec_` prefix; surrounding
-/// ASCII whitespace is trimmed first, then the prefix stripped.
-/// `None` = not base64, or empty. The key is decoded into a buffer sized once and wiped on drop
-/// (auth material is zeroised).
+/// ASCII whitespace is trimmed first, then the prefix stripped. `None` = not base64, or empty. The key
+/// is decoded into a buffer sized once and wiped on drop (auth material is zeroised).
 #[must_use]
-pub(crate) fn standard_webhooks_key(secret: &[u8]) -> Option<SecureVec> {
+pub(crate) fn standard_webhooks_key(secret: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let secret = secret.trim_ascii();
     let b64 = secret.strip_prefix(b"whsec_").unwrap_or(secret);
-    let mut key = SecureVec::zeroed(b64.len() / 4 * 3 + 3);
-    let len = STANDARD.decode_slice(b64, &mut key).ok()?;
+    let mut key = Zeroizing::new(vec![0u8; b64.len() / 4 * 3 + 3]);
+    let len = STANDARD.decode_slice(b64, &mut key[..]).ok()?;
     key.truncate(len);
     (len != 0).then_some(key)
-}
-
-/// The expected HMAC-SHA256 tag of one message under `key` (the decoded secret), in a buffer that is
-/// wiped on drop: the contract SDK's wiped HMAC, not `ring::hmac::Key`, whose key schedule is freed
-/// unwiped. The signed message is the request's own id, timestamp and body, none of it auth
-/// material, so its contiguous copy is not wiped (as the decoded `twilio` form copy is not).
-pub(crate) fn standard_webhooks_expected(
-    key: &[u8],
-    id: &[u8],
-    timestamp: &[u8],
-    body: &[u8],
-) -> SecureArray<32> {
-    SCRATCH.with_borrow_mut(|scratch| {
-        scratch.reset();
-        let signed = &mut scratch.signed;
-        signed.extend_from_slice(id);
-        signed.push(b'.');
-        signed.extend_from_slice(timestamp);
-        signed.push(b'.');
-        signed.extend_from_slice(body);
-        let tag = busbar_contract::abi::sdk::hmac::hmac_sha256(key, signed.as_slice());
-        scratch.trim();
-        tag
-    })
 }
 
 /// Why a Standard Webhooks message did not verify.
@@ -438,41 +348,80 @@ pub enum StandardWebhooksRefusal {
     Stale,
     /// No `v1` entry of `webhook-signature` matches.
     BadSignature,
+    /// The host's crypto failed: never a verdict.
+    Crypto(CryptoErr),
 }
 
-/// Verify one Standard Webhooks message: `signatures` is the `webhook-signature` header (a
-/// space-separated list of `version,base64` entries; only `v1` is judged), `now` the wall clock in
-/// seconds, `tolerance_secs` the allowed skew either way.
+/// The decimal timestamp of a `webhook-timestamp` value (surrounding ASCII whitespace ignored).
+fn parse_timestamp(timestamp: &[u8]) -> Result<u64, StandardWebhooksRefusal> {
+    std::str::from_utf8(timestamp.trim_ascii())
+        .ok()
+        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|t| t.parse().ok())
+        .ok_or(StandardWebhooksRefusal::BadTimestamp)
+}
+
+/// The Standard Webhooks signed message, `id.timestamp.body`, built into `out`.
+fn standard_message(out: &mut Vec<u8>, id: &[u8], timestamp: &[u8], body: &[u8]) {
+    out.extend_from_slice(id);
+    out.push(b'.');
+    out.extend_from_slice(timestamp);
+    out.push(b'.');
+    out.extend_from_slice(body);
+}
+
+/// One Standard Webhooks message, as much of it as its signature reads.
+#[derive(Clone, Copy)]
+pub(crate) struct Message<'a> {
+    /// `webhook-id`, raw.
+    pub id: &'a [u8],
+    /// `webhook-timestamp`, raw.
+    pub timestamp: &'a [u8],
+    /// The body.
+    pub body: &'a [u8],
+    /// `webhook-signature`: a space-separated list of `version,base64` entries.
+    pub signatures: &'a [u8],
+}
+
+/// Verify one Standard Webhooks message: only `v1` entries of its signature list are judged, `now` is
+/// the wall clock in seconds, `tolerance_secs` the allowed skew either way.
 ///
 /// `Ok` carries the timestamp, in seconds.
 ///
 /// # Errors
-/// The timestamp is malformed or outside the tolerance, or no `v1` entry matches.
-pub fn standard_webhooks_verify(
+/// The timestamp is malformed or outside the tolerance, no `v1` entry matches, or the host's crypto
+/// failed.
+pub(crate) fn standard_webhooks_verify(
+    h: &Host,
     key: &[u8],
-    id: &[u8],
-    timestamp: &[u8],
-    body: &[u8],
-    signatures: &[u8],
+    message: &Message<'_>,
     now: u64,
     tolerance_secs: u64,
 ) -> Result<u64, StandardWebhooksRefusal> {
-    let ts: u64 = std::str::from_utf8(timestamp.trim_ascii())
-        .ok()
-        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|t| t.parse().ok())
-        .ok_or(StandardWebhooksRefusal::BadTimestamp)?;
+    let ts = parse_timestamp(message.timestamp)?;
     if now.abs_diff(ts) > tolerance_secs {
         return Err(StandardWebhooksRefusal::Stale);
     }
-
-    let expected = standard_webhooks_expected(key, id, timestamp.trim_ascii(), body);
-    let matched = signatures
+    let expected = SCRATCH.with_borrow_mut(|scratch| {
+        scratch.reset();
+        standard_message(
+            &mut scratch.message,
+            message.id,
+            message.timestamp.trim_ascii(),
+            message.body,
+        );
+        let expected = h.hmac(Hash::Sha256, key, &scratch.message);
+        scratch.trim();
+        expected
+    });
+    let expected = expected.map_err(StandardWebhooksRefusal::Crypto)?;
+    let matched = message
+        .signatures
         .trim_ascii()
         .split(|b| *b == b' ')
         .filter_map(|entry| entry.strip_prefix(b"v1,"))
         .filter_map(Tag::decode)
-        .any(|tag| busbar_contract::constant_time_eq(tag.bytes(), &expected[..]));
+        .any(|tag| expected.ct_eq(tag.bytes()));
     if matched {
         Ok(ts)
     } else {
@@ -480,10 +429,45 @@ pub fn standard_webhooks_verify(
     }
 }
 
+/// The messages the two variants sign, for the unit tests: the same builders production runs, over
+/// the same scratch.
+#[cfg(test)]
+pub(crate) mod messages {
+    use super::*;
+
+    /// The `twilio` signed message of `url` and an optional form `body`.
+    pub(crate) fn twilio(url: &Url<'_>, form: Option<&[u8]>) -> Result<Vec<u8>, FormRefusal> {
+        if let Some(body) = form {
+            twilio_form_check(body)?;
+        }
+        Ok(SCRATCH.with_borrow_mut(|scratch| {
+            scratch.reset();
+            build_twilio_message(scratch, url, form);
+            scratch.message.clone()
+        }))
+    }
+
+    /// The Standard Webhooks signed message `id.timestamp.body`.
+    pub(crate) fn standard(id: &[u8], timestamp: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        standard_message(&mut out, id, timestamp, body);
+        out
+    }
+
+    /// The timestamp [`standard_webhooks_verify`] reads.
+    pub(crate) fn timestamp(value: &[u8]) -> Result<u64, StandardWebhooksRefusal> {
+        parse_timestamp(value)
+    }
+
+    /// A presented tag decoded onto the stack.
+    pub(crate) fn tag(b64: &[u8]) -> Option<Vec<u8>> {
+        Tag::decode(b64).map(|t| t.bytes().to_vec())
+    }
+
+    /// The most bytes a decoded tag may have.
+    pub(crate) const TAG_MAX: usize = TAG_CAP;
+}
+
 #[cfg(test)]
 #[path = "tests/signature_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "tests/signing.rs"]
-pub(crate) mod signing;
