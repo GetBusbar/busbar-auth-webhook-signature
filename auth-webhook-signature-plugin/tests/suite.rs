@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_auth_webhook_signature::PLUGIN;
 use busbar_plugin_abi::auth::BAD_CREDENTIAL;
-use busbar_plugin_abi::fail::refused::R_CONFIG;
+use busbar_plugin_abi::fail::refused::{R_CONFIG, R_REPLAYED};
 use busbar_plugin_abi::records::core_cfg;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::suites::{self, AuthCase, AuthIn, Expect, MigrateExpect};
@@ -334,7 +334,10 @@ fn standard_webhooks_deliveries_are_identified_or_refused() {
     let signature_only = [line("webhook-signature", SW_SIG)];
     let twilio_only = [line("x-twilio-signature", "AAAAAAAAAAAAAAAAAAAAAAAAAAA=")];
 
-    let cases = [
+    // Every accepted request below is one delivery (one `webhook-id` and `webhook-timestamp`, so one
+    // replay key), and the suite's kernel side admits a replay claim once per run (the adapter turns a lost
+    // claim into `R_REPLAYED`, plugin-loader adapters/auth.rs `admit`). So each is its own suite run.
+    let accepted = [
         AuthCase {
             req: request("POST", "/v1/webhooks/inbound", "", &all, SW_BODY, SW_NOW),
             expect: Expect::Subject(SENDER),
@@ -369,6 +372,16 @@ fn standard_webhooks_deliveries_are_identified_or_refused() {
         },
         AuthCase {
             req: request("POST", "/v1/webhooks/inbound", "", &padded, SW_BODY, SW_NOW),
+            expect: Expect::Subject(SENDER),
+        },
+    ];
+    for case in accepted {
+        suites::auth(&PLUGIN, SW_SETTINGS, needs_with(SW_SECRET), &[case]);
+    }
+
+    let cases = [
+        AuthCase {
+            req: request("POST", "/v1/webhooks/inbound", "", &all, SW_BODY, SW_NOW),
             expect: Expect::Subject(SENDER),
         },
         // Refused: another signature, only another version, another id, a changed body, a stale or
@@ -485,6 +498,15 @@ fn standard_webhooks_deliveries_are_identified_or_refused() {
                 SW_NOW,
             ),
             expect: Expect::NotMine,
+        },
+        // The accepted delivery again, its padded-timestamp form included: the same replay key, a replay.
+        AuthCase {
+            req: request("POST", "/v1/webhooks/inbound", "", &all, SW_BODY, SW_NOW),
+            expect: Expect::Rejected(R_REPLAYED),
+        },
+        AuthCase {
+            req: request("POST", "/v1/webhooks/inbound", "", &padded, SW_BODY, SW_NOW),
+            expect: Expect::Rejected(R_REPLAYED),
         },
     ];
     suites::auth(&PLUGIN, SW_SETTINGS, needs_with(SW_SECRET), &cases);
