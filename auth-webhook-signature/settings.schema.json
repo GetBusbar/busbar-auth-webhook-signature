@@ -1,11 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Webhook signature settings",
-  "description": "Lifecycle settings parsed as Settings. signing_secret is resolved via the Statement secret_refs and lent separately, never accepted in this object.",
+  "description": "Settings parsed as Settings. signing_secret is the shared signing secret: a secret reference core bound to {\"$secret\": n} (resolved by open), or a 1.5 literal string that open converts (core lifts it into a secret file).",
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "variant"
+    "variant",
+    "signing_secret"
   ],
   "properties": {
     "variant": {
@@ -13,6 +14,29 @@
       "enum": [
         "twilio",
         "standard-webhooks"
+      ]
+    },
+    "signing_secret": {
+      "description": "The shared signing secret (twilio: the account auth token; standard-webhooks: the whsec_ secret). A bound reference, or a 1.5 literal string.",
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "$secret"
+          ],
+          "properties": {
+            "$secret": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        }
       ]
     },
     "origin": {

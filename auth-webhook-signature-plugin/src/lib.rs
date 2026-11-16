@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `webhook-signature` auth as a droppable busbar plugin: the `cdylib` a signed tarball carries
-//! (`kind: auth`, key `webhook-signature`). The logic crate exposes only its registration entry, and its door
-//! (`busbar_auth_webhook_signature::door`) is exported as this image's ONE symbol,
-//! `busbar_plugin_door` (`export_door!`), so the library carries exactly the door
-//! a busbar build links.
-//!
-//! This crate is `deny`, not `forbid`: the export macro's `#[unsafe(no_mangle)]` is the one
-//! reviewed exemption (a `forbid` cannot be lifted for it). No other `unsafe` exists here.
+//! The `webhook-signature` auth as a droppable `kind: auth` plugin: the logic crate exposes only its
+//! `PLUGIN` header, exported here as this image's ONE symbol, `busbar_plugin` (`export!`, whose one
+//! `#[unsafe(no_mangle)]` attribute is the only `unsafe` token a plugin crate carries, so this crate
+//! cannot `forbid(unsafe_code)`). The logic crate holds no `unsafe` and exports nothing, so a build that
+//! links it carries no symbol.
 
-#![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
-pub use busbar_auth_webhook_signature::{door, MACRO_DOOR};
-
-busbar_contract::export_door!(busbar_auth_webhook_signature::door);
+busbar_plugin_abi::export!(busbar_auth_webhook_signature::PLUGIN);
