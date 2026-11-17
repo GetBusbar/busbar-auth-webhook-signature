@@ -229,6 +229,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
+ "sonic-rs",
 ]
 
 [[package]]

@@ -1,37 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The embedded schema and the real settings parser agree on representative settings.
+//! The embedded schema and the real settings parser agree on representative settings. Each
+//! settings document is stated as JSON text; `jsonschema` is reached only through the settings
+//! profile helper (DEP-3: no test names the JSON crate behind it).
 
 #[path = "../../testing/settings/integer_token.rs"]
 mod settings_profile;
 
 use super::*;
-use serde_json::{json, Value};
 
-/// A settings object with a literal signing secret added (the schema and the parser both require one).
-fn with_secret(mut settings: Value) -> Value {
-    if let Some(object) = settings.as_object_mut() {
-        object
-            .entry("signing_secret")
-            .or_insert_with(|| json!("secret"));
+/// The secret the cases add when they state none (the schema and the parser both require one).
+const SECRET: &str = r#""signing_secret":"secret""#;
+
+/// `settings` (a JSON object's text) with [`SECRET`] added when it names no signing secret.
+/// Anything that is not an object is returned as it is.
+fn with_secret(settings: &str) -> String {
+    match settings.strip_prefix('{') {
+        Some(_) if settings.contains("\"signing_secret\"") => settings.to_string(),
+        Some("}") => format!("{{{SECRET}}}"),
+        Some(rest) => format!("{{{SECRET},{rest}"),
+        None => settings.to_string(),
     }
-    settings
 }
 
-fn check(cases: &[(Value, bool)]) {
-    let schema: Value = serde_json::from_str(SETTINGS_SCHEMA).expect("schema JSON");
+fn check(cases: &[(String, bool)]) {
+    let schema = settings_profile::json(SETTINGS_SCHEMA.as_bytes());
     let validator = settings_profile::validator(&schema).expect("valid settings schema");
     for (settings, accepted) in cases {
-        let bytes = serde_json::to_vec(settings).expect("settings JSON");
-        let instance = settings_profile::instance(&bytes).expect("settings instance");
+        let instance = settings_profile::instance(settings.as_bytes()).expect("settings instance");
         assert_eq!(
             validator.is_valid(&instance),
             *accepted,
             "schema: {settings}"
         );
         assert_eq!(
-            Settings::parse(&bytes).is_ok(),
+            Settings::parse(settings.as_bytes()).is_ok(),
             *accepted,
             "parser: {settings}"
         );
@@ -40,43 +44,43 @@ fn check(cases: &[(Value, bool)]) {
 
 #[test]
 fn settings_schema_matches_the_settings_parser() {
-    let cases: Vec<(Value, bool)> = [
-        (json!({"variant":"standard-webhooks"}), true),
+    let cases: Vec<(String, bool)> = [
+        (r#"{"variant":"standard-webhooks"}"#, true),
         (
-            json!({"variant":"standard-webhooks","origin":null,"tolerance_secs":null,"subject":null}),
+            r#"{"variant":"standard-webhooks","origin":null,"tolerance_secs":null,"subject":null}"#,
             true,
         ),
         (
-            json!({"variant":"standard-webhooks","tolerance_secs":0,"subject":" "}),
+            r#"{"variant":"standard-webhooks","tolerance_secs":0,"subject":" "}"#,
             true,
         ),
         (
-            json!({"variant":"standard-webhooks","tolerance_secs":-1}),
+            r#"{"variant":"standard-webhooks","tolerance_secs":-1}"#,
             false,
         ),
         (
-            json!({"variant":"standard-webhooks","origin":"https://edge.example"}),
+            r#"{"variant":"standard-webhooks","origin":"https://edge.example"}"#,
             false,
         ),
         (
-            json!({"variant":"twilio","origin":"wss://edge.example"}),
+            r#"{"variant":"twilio","origin":"wss://edge.example"}"#,
             true,
         ),
         (
-            json!({"variant":"twilio","origin":"https://[::1]:443","tolerance_secs":null}),
+            r#"{"variant":"twilio","origin":"https://[::1]:443","tolerance_secs":null}"#,
             true,
         ),
-        (json!({"variant":"twilio","origin":"1://host:999999"}), true),
+        (r#"{"variant":"twilio","origin":"1://host:999999"}"#, true),
         (
-            json!({"variant":"twilio","origin":"https://host","tolerance_secs":0}),
+            r#"{"variant":"twilio","origin":"https://host","tolerance_secs":0}"#,
             false,
         ),
-        (json!({"variant":"twilio"}), false),
-        (json!({"variant":"twilio","origin":null}), false),
-        (json!({"variant":"standard-webhooks","subject":""}), false),
-        (json!({"variant":"unknown"}), false),
-        (json!({}), false),
-        (json!([]), false),
+        (r#"{"variant":"twilio"}"#, false),
+        (r#"{"variant":"twilio","origin":null}"#, false),
+        (r#"{"variant":"standard-webhooks","subject":""}"#, false),
+        (r#"{"variant":"unknown"}"#, false),
+        ("{}", false),
+        ("[]", false),
     ]
     .into_iter()
     .map(|(settings, accepted)| (with_secret(settings), accepted))
@@ -87,49 +91,47 @@ fn settings_schema_matches_the_settings_parser() {
 /// The signing secret: a bound reference or a 1.5 literal string, required, and nothing else.
 #[test]
 fn settings_schema_takes_the_signing_secret_as_a_reference_or_a_literal() {
-    let standard = |secret: Value| {
-        let mut settings = json!({"variant":"standard-webhooks"});
-        if !secret.is_null() {
-            settings["signing_secret"] = secret;
-        }
-        settings
+    let standard = |secret: Option<&str>| match secret {
+        None => r#"{"variant":"standard-webhooks"}"#.to_string(),
+        Some(secret) => format!(r#"{{"variant":"standard-webhooks","signing_secret":{secret}}}"#),
     };
     check(&[
-        (standard(Value::Null), false),
+        (standard(None), false),
         (
-            standard(json!("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")),
+            standard(Some(r#""whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw""#)),
             true,
         ),
-        (standard(json!({"$secret": 1})), true),
-        (standard(json!({"$secret": 65535})), true),
-        (standard(json!({"$secret": 0})), false),
-        (standard(json!({"$secret": 65536})), false),
-        (standard(json!({"$secret": "1"})), false),
-        (standard(json!({"$secret": 1, "extra": 1})), false),
-        (standard(json!({})), false),
-        (standard(json!("")), false),
-        (standard(json!(5)), false),
-        (standard(json!(["secret"])), false),
-        (standard(json!(true)), false),
+        (standard(Some(r#"{"$secret": 1}"#)), true),
+        (standard(Some(r#"{"$secret": 65535}"#)), true),
+        (standard(Some(r#"{"$secret": 0}"#)), false),
+        (standard(Some(r#"{"$secret": 65536}"#)), false),
+        (standard(Some(r#"{"$secret": "1"}"#)), false),
+        (standard(Some(r#"{"$secret": 1, "extra": 1}"#)), false),
+        (standard(Some("{}")), false),
+        (standard(Some(r#""""#)), false),
+        (standard(Some("5")), false),
+        (standard(Some(r#"["secret"]"#)), false),
+        (standard(Some("true")), false),
     ]);
 }
 
 #[test]
 fn settings_schema_origin_authorities_match_the_parser() {
+    // Each origin as a JSON string token.
     for (origin, accepted) in [
-        ("https://host/", false),
-        ("https://host?query", false),
-        ("https://host#fragment", false),
-        ("https://host:", false),
-        ("https://host:abc", false),
-        ("https://[]", false),
-        ("https://[::1]extra", false),
-        ("https://host\n", false),
-        ("https://host[a", true),
-        ("https://userinfo@host", true),
+        (r#""https://host/""#, false),
+        (r#""https://host?query""#, false),
+        (r#""https://host#fragment""#, false),
+        (r#""https://host:""#, false),
+        (r#""https://host:abc""#, false),
+        (r#""https://[]""#, false),
+        (r#""https://[::1]extra""#, false),
+        (r#""https://host\n""#, false),
+        (r#""https://host[a""#, true),
+        (r#""https://userinfo@host""#, true),
     ] {
         check(&[(
-            with_secret(json!({"variant":"twilio","origin":origin})),
+            with_secret(&format!(r#"{{"variant":"twilio","origin":{origin}}}"#)),
             accepted,
         )]);
     }
@@ -138,20 +140,20 @@ fn settings_schema_origin_authorities_match_the_parser() {
 /// The schema's defaults are the parser's.
 #[test]
 fn settings_schema_defaults_are_the_parsers() {
-    let schema: Value = serde_json::from_str(SETTINGS_SCHEMA).unwrap();
+    let schema = settings_profile::json(SETTINGS_SCHEMA.as_bytes());
     assert_eq!(
         schema["allOf"][0]["else"]["properties"]["tolerance_secs"]["default"],
         DEFAULT_TOLERANCE_SECS
     );
     for (branch, variant) in [("then", "twilio"), ("else", "standard-webhooks")] {
         let settings = if variant == "twilio" {
-            with_secret(json!({"variant":variant,"origin":"https://edge.example"}))
+            with_secret(&format!(
+                r#"{{"variant":"{variant}","origin":"https://edge.example"}}"#
+            ))
         } else {
-            with_secret(json!({"variant":variant}))
+            with_secret(&format!(r#"{{"variant":"{variant}"}}"#))
         };
-        let (config, _) = Settings::parse(&serde_json::to_vec(&settings).unwrap())
-            .unwrap()
-            .split();
+        let (config, _) = Settings::parse(settings.as_bytes()).unwrap().split();
         assert_eq!(
             schema["allOf"][0][branch]["properties"]["subject"]["default"],
             config.subject
@@ -161,9 +163,9 @@ fn settings_schema_defaults_are_the_parsers() {
 
 #[test]
 fn settings_schema_integer_tokens_match_native_parser() {
-    let schema: serde_json::Value = serde_json::from_str(SETTINGS_SCHEMA).unwrap();
+    let schema = settings_profile::json(SETTINGS_SCHEMA.as_bytes());
     let profile = settings_profile::validator(&schema).unwrap();
-    let standard = jsonschema::validator_for(&schema).unwrap();
+    let standard = settings_profile::standard(&schema).unwrap();
     assert_eq!(schema["x-busbar-settings-profile"], "integer-token-v1");
     for (pointer, template, integer, kind) in [(
         r#"/properties/tolerance_secs"#,

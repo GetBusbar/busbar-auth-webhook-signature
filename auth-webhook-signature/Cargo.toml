@@ -30,7 +30,10 @@ form_urlencoded = { workspace = true }
 percent-encoding = { workspace = true }
 
 [dev-dependencies]
+# Schema validation in tests, through testing/settings/integer_token.rs only (no test names serde_json).
 jsonschema = { workspace = true }
+# The settings tests and the schema profile read JSON with sonic-rs (DEP-3).
+sonic-rs = { workspace = true }
 
 [lints]
 workspace = true

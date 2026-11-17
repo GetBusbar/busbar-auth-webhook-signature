@@ -123,6 +123,75 @@ fn settings_refusals_name_what_is_wrong() {
     }
 }
 
+/// A number token at `tolerance_secs`: the refusal each token form answers (DES-WEBHOOK-SIG-5 §4.3),
+/// as the decoder words it.
+#[test]
+fn tolerance_number_tokens_answer_by_their_form() {
+    const OUT_OF_RANGE: &str = "settings.tolerance_secs: out of range, a count of seconds from 0";
+    const WRONG_TYPE: &str = "settings: a value has the wrong type";
+    const TOO_BIG: &str = "settings: a number is out of range";
+    let bag = |token: &str| {
+        format!(
+            r#"{{"variant":"standard-webhooks","signing_secret":{{"$secret":1}},"tolerance_secs":{token}}}"#
+        )
+    };
+    for (token, want) in [
+        ("-1", OUT_OF_RANGE),
+        ("-9223372036854775808", OUT_OF_RANGE),
+        ("-9223372036854775809", WRONG_TYPE),
+        ("-0", WRONG_TYPE),
+        ("18446744073709551616", WRONG_TYPE),
+        ("1.0", WRONG_TYPE),
+        ("1e0", WRONG_TYPE),
+        ("1E+0", WRONG_TYPE),
+        ("-0.0", WRONG_TYPE),
+        ("0e0", WRONG_TYPE),
+        ("1.5", WRONG_TYPE),
+        ("1e400", TOO_BIG),
+        ("1e999", TOO_BIG),
+        ("-1e400", TOO_BIG),
+    ] {
+        assert_eq!(parse(&bag(token)).err(), Some(want), "{token}");
+    }
+    let max = parse(&bag("18446744073709551615")).expect("u64::MAX");
+    assert_eq!(max.tolerance_secs, Some(u64::MAX));
+}
+
+/// Keys are compared decoded, and the first refusal in document order wins over a later one and
+/// over the cross-field checks.
+#[test]
+fn settings_refusals_follow_document_order() {
+    let unknown = "settings: an unknown key is set; the keys are `variant`, `origin`, `tolerance_secs`, `subject` and `signing_secret`";
+    let escaped = parse(
+        r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":1}}"#,
+    )
+    .expect("an escaped key is its decoded name");
+    assert_eq!(
+        escaped.signing_secret,
+        SigningSecret::Reference(Bound { handle: 1 })
+    );
+    assert_eq!(
+        parse(r#"{"x":1,"variant":"standard-webhooks","signing_secret":{"$secret":1},"tolerance_secs":"a"}"#)
+            .err(),
+        Some(unknown)
+    );
+    assert_eq!(
+        parse(r#"{"variant":"twilio","origin":"wss://edge.example.com/","signing_secret":{"$secret":0}}"#)
+            .err(),
+        Some("settings.origin: must be scheme://authority, with no path, query or fragment")
+    );
+    let deep = format!(
+        r#"{{"x":{}{},"variant":"standard-webhooks","signing_secret":{{"$secret":1}}}}"#,
+        "[".repeat(100),
+        "]".repeat(100)
+    );
+    assert_eq!(
+        parse(&deep).err(),
+        Some(unknown),
+        "100 deep under an unknown key"
+    );
+}
+
 /// The two shapes of the signing secret, and what `split` keeps apart.
 #[test]
 fn the_signing_secret_is_a_bound_reference_or_a_literal() {
@@ -194,9 +263,9 @@ fn twilio_origin_ports_are_validated_without_changing_signed_authorities() {
         "https://[::1]:",
         "wss://[::1]:abc",
     ] {
+        // None of these origins holds a character JSON escapes.
         let settings =
-            serde_json::json!({"variant": "twilio", "origin": origin, "signing_secret": "t"})
-                .to_string();
+            format!(r#"{{"variant":"twilio","origin":"{origin}","signing_secret":"t"}}"#);
         assert!(parse(&settings).is_err(), "{origin}");
     }
     for origin in [
@@ -209,9 +278,9 @@ fn twilio_origin_ports_are_validated_without_changing_signed_authorities() {
         "wss://[2001:db8::1]:443",
         "https://userinfo@host",
     ] {
+        // None of these origins holds a character JSON escapes.
         let settings =
-            serde_json::json!({"variant": "twilio", "origin": origin, "signing_secret": "t"})
-                .to_string();
+            format!(r#"{{"variant":"twilio","origin":"{origin}","signing_secret":"t"}}"#);
         let parsed = parse(&settings).expect("a valid authority");
         assert_eq!(parsed.origin.as_deref(), Some(origin), "kept as written");
     }

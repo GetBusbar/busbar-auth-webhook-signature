@@ -1,26 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Busbar settings profile, in addition to JSON Schema 2020-12.
+//! Busbar settings profile, in addition to JSON Schema 2020-12, and the one place the tests meet
+//! `jsonschema` (DEP-3: JSON is sonic-rs; no test names serde_json).
 //! Judge only an [`instance`] of the original settings bytes: it reads every number token
-//! through serde_json's typed reader, the reading a native settings parser uses, so the
-//! profile and the parser judge one reading with or without `arbitrary_precision`.
+//! through sonic-rs's typed reader, the reading the native settings parser uses, so the
+//! profile and the parser judge one reading.
 
 use jsonschema::{Keyword, ValidationError, Validator};
-use serde_json::{Map, Value};
+
+/// The JSON value `jsonschema`'s validators judge, named through its own `Json` representation
+/// trait (the representation's owned node type) rather than through the crate behind it.
+pub type Value = <jsonschema::json::SerdeJson as jsonschema::json::Json>::StringBuffer;
+
+/// `text` as a JSON value, read by sonic-rs.
+///
+/// # Panics
+/// When `text` is not JSON: a test states its documents.
+#[must_use]
+pub fn json(text: &[u8]) -> Value {
+    sonic_rs::from_slice(text).expect("a test states JSON")
+}
+
+/// The standard JSON Schema 2020-12 validator of `schema`, without the Busbar profile.
+///
+/// # Errors
+/// Refuses an invalid JSON Schema.
+pub fn standard(schema: &Value) -> Result<Validator, ValidationError<'static>> {
+    jsonschema::validator_for(schema)
+}
 
 /// The settings document as the profile judges it.
 ///
-/// Strings, objects and arrays are serde_json's own. Each number token is read by serde_json's
-/// typed reader as `u64`, else `i64`, else `f64`: the first reading a native integer field
-/// accepts is the one kept, and a token no integer field accepts stays a non-integer number.
-/// A `Value` parsed directly is not that reading under `arbitrary_precision` (`-0` reads as `0`).
+/// Strings, objects and arrays are read as sonic-rs reads them. Each number token is read by
+/// sonic-rs's typed reader as `u64`, else `i64`, else `f64`: the first reading a native integer
+/// field accepts is the one kept, and a token no integer field accepts stays a non-integer number.
 ///
 /// # Errors
-/// Refuses bytes serde_json refuses, and a number its typed reader cannot read.
-pub fn instance(settings: &[u8]) -> serde_json::Result<Value> {
-    // Well-formed JSON within serde_json's own limits; the walk below relies on it.
-    serde_json::from_slice::<Value>(settings)?;
+/// Refuses bytes sonic-rs refuses, and a number its typed reader cannot read.
+pub fn instance(settings: &[u8]) -> sonic_rs::Result<Value> {
+    // Well-formed JSON within sonic-rs's own limits; the walk below relies on it.
+    sonic_rs::from_slice::<sonic_rs::Value>(settings)?;
     Tokens {
         text: settings,
         at: 0,
@@ -28,7 +48,7 @@ pub fn instance(settings: &[u8]) -> serde_json::Result<Value> {
     .value()
 }
 
-/// A walk over JSON that serde_json has already accepted.
+/// A walk over JSON that sonic-rs has already accepted.
 struct Tokens<'t> {
     text: &'t [u8],
     at: usize,
@@ -43,23 +63,23 @@ impl Tokens<'_> {
         self.text[self.at]
     }
 
-    fn value(&mut self) -> serde_json::Result<Value> {
+    fn value(&mut self) -> sonic_rs::Result<Value> {
         Ok(match self.peek() {
             b'{' => {
                 self.at += 1;
-                let mut object = Map::new();
+                let mut object = Vec::new();
                 while self.peek() != b'}' {
                     let key = self.string()?;
                     self.peek();
                     self.at += 1; // `:`
                     let value = self.value()?;
-                    object.insert(key, value);
+                    object.push((key, value));
                     if self.peek() == b',' {
                         self.at += 1;
                     }
                 }
                 self.at += 1;
-                Value::Object(object)
+                Value::Object(object.into_iter().collect())
             }
             b'[' => {
                 self.at += 1;
@@ -86,17 +106,17 @@ impl Tokens<'_> {
         value
     }
 
-    fn string(&mut self) -> serde_json::Result<String> {
+    fn string(&mut self) -> sonic_rs::Result<String> {
         let start = self.at;
         self.at += 1;
         while self.text[self.at] != b'"' {
             self.at += if self.text[self.at] == b'\\' { 2 } else { 1 };
         }
         self.at += 1;
-        serde_json::from_slice(&self.text[start..self.at])
+        sonic_rs::from_slice(&self.text[start..self.at])
     }
 
-    fn number(&mut self) -> serde_json::Result<Value> {
+    fn number(&mut self) -> sonic_rs::Result<Value> {
         let start = self.at;
         while self
             .text
@@ -106,14 +126,14 @@ impl Tokens<'_> {
             self.at += 1;
         }
         let token = &self.text[start..self.at];
-        if let Ok(unsigned) = serde_json::from_slice::<u64>(token) {
+        if let Ok(unsigned) = sonic_rs::from_slice::<u64>(token) {
             return Ok(Value::from(unsigned));
         }
-        if let Ok(signed) = serde_json::from_slice::<i64>(token) {
+        if let Ok(signed) = sonic_rs::from_slice::<i64>(token) {
             return Ok(Value::from(signed));
         }
-        // serde_json's typed reader yields only finite values, so this is always a number.
-        serde_json::from_slice::<f64>(token).map(Value::from)
+        // The typed reader yields only finite values, so this is always a number.
+        sonic_rs::from_slice::<f64>(token).map(Value::from)
     }
 }
 
