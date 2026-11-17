@@ -6,6 +6,9 @@ use super::*;
 
 const SECRET: &str = r#""signing_secret":"twilio-auth-token""#;
 
+/// The refusal of a signing secret that is not a secret reference (DES-WEBHOOK-SIG-5 r3 §3).
+const NOT_A_REFERENCE: &str = "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}; a literal secret is not accepted";
+
 #[test]
 fn signing_keys_use_shared_byte_custody_without_a_length_cap() {
     let token = "t".repeat(17 * 1024);
@@ -36,10 +39,10 @@ fn parse(text: &str) -> Result<Settings, &'static str> {
 fn settings_refusals_name_what_is_wrong() {
     let cases: &[(&str, &str)] = &[
         ("not json", "settings: not well-formed JSON"),
-        ("[]", "settings: must be a JSON object"),
+        ("[]", "settings: must be a JSON object with variant and signing_secret; see the plugin README"),
         (
             r#" ["twilio","wss://edge.example.com"]"#,
-            "settings: must be a JSON object",
+            "settings: must be a JSON object with variant and signing_secret; see the plugin README",
         ),
         (
             "{}",
@@ -54,56 +57,56 @@ fn settings_refusals_name_what_is_wrong() {
             "settings.signing_secret: required",
         ),
         (
-            r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":"t","extra":1}"#,
+            r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":1},"extra":1}"#,
             "settings: an unknown key is set; the keys are `variant`, `origin`, `tolerance_secs`, `subject` and `signing_secret`",
         ),
         (
-            r#"{"variant":"standard-webhooks","signing_secret":"t","tolerance_secs":"300"}"#,
+            r#"{"variant":"standard-webhooks","signing_secret":{"$secret":1},"tolerance_secs":"300"}"#,
             "settings: a value has the wrong type",
         ),
         (
-            r#"{"variant":"standard-webhooks","variant":"twilio","signing_secret":"t"}"#,
+            r#"{"variant":"standard-webhooks","variant":"twilio","signing_secret":{"$secret":1}}"#,
             "settings: a key is set twice",
         ),
         (
-            r#"{"variant":"standard-webhooks","signing_secret":"t","tolerance_secs":-1}"#,
+            r#"{"variant":"standard-webhooks","signing_secret":{"$secret":1},"tolerance_secs":-1}"#,
             "settings.tolerance_secs: out of range, a count of seconds from 0",
         ),
         (
-            r#"{"variant":"standard-webhooks","signing_secret":"t","tolerance_secs":1e400}"#,
+            r#"{"variant":"standard-webhooks","signing_secret":{"$secret":1},"tolerance_secs":1e400}"#,
             "settings: a number is out of range",
         ),
         (
-            r#"{"variant":"twilio","signing_secret":"t"}"#,
+            r#"{"variant":"twilio","signing_secret":{"$secret":1}}"#,
             "settings.origin: required for `twilio`",
         ),
         (
-            r#"{"variant":"twilio","origin":"wss://edge.example.com/","signing_secret":"t"}"#,
+            r#"{"variant":"twilio","origin":"wss://edge.example.com/","signing_secret":{"$secret":1}}"#,
             "settings.origin: must be scheme://authority, with no path, query or fragment",
         ),
         (
-            r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":"t","tolerance_secs":1}"#,
+            r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":1},"tolerance_secs":1}"#,
             "settings.tolerance_secs: a `standard-webhooks` setting",
         ),
         (
-            r#"{"variant":"standard-webhooks","origin":"https://x","signing_secret":"t"}"#,
+            r#"{"variant":"standard-webhooks","origin":"https://x","signing_secret":{"$secret":1}}"#,
             "settings.origin: a `twilio` setting",
         ),
         (
-            r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":"t","subject":""}"#,
+            r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":1},"subject":""}"#,
             "settings.subject: must not be empty",
         ),
         (
             r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":""}"#,
-            "settings.signing_secret: must not be empty",
+            "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}; a literal secret is not accepted",
         ),
         (
             r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":" \t "}"#,
-            "settings.signing_secret: must not be empty",
+            "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}; a literal secret is not accepted",
         ),
         (
             r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":5}"#,
-            "settings.signing_secret: must be a secret reference or a string",
+            "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}; a literal secret is not accepted",
         ),
         (
             r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":0}}"#,
@@ -115,7 +118,7 @@ fn settings_refusals_name_what_is_wrong() {
         ),
         (
             r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":1,"x":1}}"#,
-            "settings.signing_secret: must be a secret reference or a string",
+            "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}; a literal secret is not accepted",
         ),
     ];
     for (settings, want) in cases {
@@ -166,10 +169,7 @@ fn settings_refusals_follow_document_order() {
         r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":1}}"#,
     )
     .expect("an escaped key is its decoded name");
-    assert_eq!(
-        escaped.signing_secret,
-        SigningSecret::Reference(Bound { handle: 1 })
-    );
+    assert_eq!(escaped.signing_secret, Bound { handle: 1 });
     assert_eq!(
         parse(r#"{"x":1,"variant":"standard-webhooks","signing_secret":{"$secret":1},"tolerance_secs":"a"}"#)
             .err(),
@@ -202,7 +202,7 @@ fn the_document_is_judged_well_formed_and_shallow_before_its_members() {
     assert_eq!(parse(r#"{"x":1,"variant":"#).err(), Some(NOT_WELL_FORMED));
     assert_eq!(
         parse(&nested(127)).err(),
-        Some("settings: must be a JSON object"),
+        Some("settings: must be a JSON object with variant and signing_secret; see the plugin README"),
         "127 deep is within the limit"
     );
     for document in [
@@ -221,37 +221,115 @@ fn the_document_is_judged_well_formed_and_shallow_before_its_members() {
     }
 }
 
-/// The two shapes of the signing secret, and what `split` keeps apart.
+/// The canonical shape only (DES-WEBHOOK-SIG-5 r3 §3): `null` is an absent `origin`, `tolerance_secs`
+/// or `subject`; a `signing_secret` that is not exactly one `$secret` member holding a `u64` token
+/// is not a reference, and a `u64` handle outside 1..=65535 is no reference core issues.
 #[test]
-fn the_signing_secret_is_a_bound_reference_or_a_literal() {
+fn settings_in_no_canonical_shape_are_refused_with_a_remedy() {
+    let twilio = |secret: &str| {
+        format!(
+            r#"{{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{secret}}}"#
+        )
+    };
+    for secret in [
+        r#""t""#,
+        "null",
+        "true",
+        r#"["t"]"#,
+        "{}",
+        r#"{"$secret":"1"}"#,
+        r#"{"$secret":-1}"#,
+        r#"{"$secret":1.0}"#,
+        r#"{"$secret":1,"$secret":2}"#,
+        r#"{"$secret":null}"#,
+    ] {
+        assert_eq!(
+            parse(&twilio(secret)).err(),
+            Some(NOT_A_REFERENCE),
+            "{secret}"
+        );
+    }
+    assert_eq!(
+        parse(&twilio(r#"{"$secret":4294967296}"#)).err(),
+        Some("settings.signing_secret: not a secret reference")
+    );
+    assert_eq!(
+        parse(r#"{"variant":null,"signing_secret":{"$secret":1}}"#).err(),
+        Some("settings: a value has the wrong type")
+    );
+    assert_eq!(
+        parse(r#"{"variant":"twilio","origin":null,"signing_secret":{"$secret":1}}"#).err(),
+        Some("settings.origin: required for `twilio`")
+    );
+    let absent = parse(
+        r#"{"variant":"standard-webhooks","origin":null,"tolerance_secs":null,"subject":null,"signing_secret":{"$secret":1}}"#,
+    )
+    .expect("null is an absent member");
+    assert_eq!(
+        (absent.origin, absent.tolerance_secs, absent.subject),
+        (None, None, None)
+    );
+    for malformed in [
+        &br#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":1}} x"#[..],
+        b"{\"variant\":\"tw\xffilio\",\"signing_secret\":{\"$secret\":1}}",
+    ] {
+        assert_eq!(
+            Settings::parse(malformed).err(),
+            Some("settings: not well-formed JSON")
+        );
+    }
+    assert_eq!(
+        parse("null").err(),
+        Some("settings: must be a JSON object with variant and signing_secret; see the plugin README")
+    );
+}
+
+/// The signing secret is a bound reference, and what `split` keeps apart.
+#[test]
+fn the_signing_secret_is_a_bound_reference() {
     let bound = parse(
         r#"{"variant":"standard-webhooks","signing_secret":{"$secret":7},"tolerance_secs":0,"subject":" "}"#,
     )
     .expect("a bound reference");
     let (config, secret) = bound.split();
-    assert_eq!(secret, SigningSecret::Reference(Bound { handle: 7 }));
+    assert_eq!(secret, Bound { handle: 7 });
     assert_eq!(config.variant, Variant::StandardWebhooks);
     assert_eq!(config.tolerance_secs, Some(0));
     assert_eq!(config.subject, " ", "whitespace is retained");
 
     let literal = parse(&format!(
         r#"{{"variant":"twilio","origin":"wss://edge.example.com",{SECRET}}}"#
-    ))
-    .expect("a 1.5 literal");
-    let (config, secret) = literal.split();
-    assert_eq!(secret, SigningSecret::Literal("twilio-auth-token".into()));
+    ));
+    assert_eq!(
+        literal.err(),
+        Some(NOT_A_REFERENCE),
+        "a literal is not a reference"
+    );
+    let twilio = parse(
+        r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":1}}"#,
+    )
+    .expect("a bound reference");
+    let (config, _) = twilio.split();
     assert_eq!(config.subject, "webhook-signature:twilio", "the default");
 }
 
-/// The literal never reaches a Debug line.
+/// No secret reaches a formatted line: a literal is refused with a line that never quotes it, and an
+/// accepted document's Debug shows no document text.
 #[test]
 fn the_signing_secret_is_never_formatted() {
-    let literal = parse(&format!(
+    let refused = parse(&format!(
         r#"{{"variant":"twilio","origin":"wss://edge.example.com",{SECRET}}}"#
     ))
+    .expect_err("a literal is refused");
+    assert!(!refused.contains("twilio-auth-token"), "{refused}");
+    let settings = parse(
+        r#"{"variant":"twilio","origin":"wss://edge.example.com","subject":"who-sends","signing_secret":{"$secret":9}}"#,
+    )
     .expect("settings");
-    let shown = format!("{literal:?} {:?}", literal.signing_secret);
-    assert!(!shown.contains("twilio-auth-token"), "{shown}");
+    let shown = format!("{settings:?}");
+    for text in ["edge.example.com", "who-sends", "9"] {
+        assert!(!shown.contains(text), "{shown}");
+    }
 }
 
 /// The key an instance judges with, from the secret as resolved.
@@ -293,8 +371,9 @@ fn twilio_origin_ports_are_validated_without_changing_signed_authorities() {
         "wss://[::1]:abc",
     ] {
         // None of these origins holds a character JSON escapes.
-        let settings =
-            format!(r#"{{"variant":"twilio","origin":"{origin}","signing_secret":"t"}}"#);
+        let settings = format!(
+            r#"{{"variant":"twilio","origin":"{origin}","signing_secret":{{"$secret":1}}}}"#
+        );
         assert!(parse(&settings).is_err(), "{origin}");
     }
     for origin in [
@@ -308,8 +387,9 @@ fn twilio_origin_ports_are_validated_without_changing_signed_authorities() {
         "https://userinfo@host",
     ] {
         // None of these origins holds a character JSON escapes.
-        let settings =
-            format!(r#"{{"variant":"twilio","origin":"{origin}","signing_secret":"t"}}"#);
+        let settings = format!(
+            r#"{{"variant":"twilio","origin":"{origin}","signing_secret":{{"$secret":1}}}}"#
+        );
         let parsed = parse(&settings).expect("a valid authority");
         assert_eq!(parsed.origin.as_deref(), Some(origin), "kept as written");
     }
