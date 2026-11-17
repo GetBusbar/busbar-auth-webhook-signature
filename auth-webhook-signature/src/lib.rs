@@ -60,10 +60,10 @@ use busbar_plugin_abi::host::{level, Host, HostExt};
 use busbar_plugin_abi::need::{need, ChainBytes, SecretHandle};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{core_cfg, settled, tag, Full, Out, Writer};
+use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::types::Pair;
 use busbar_plugin_abi::Auth;
 use serde::Deserialize;
-use zeroize::Zeroizing;
 
 #[cfg(test)]
 #[path = "settings_schema_tests.rs"]
@@ -347,10 +347,7 @@ pub(crate) fn config_refusal(text: &'static str) -> Fail {
 ///
 /// # Errors
 /// The secret is empty, not UTF-8, or (for `standard-webhooks`) not base64.
-pub(crate) fn signing_key(
-    variant: Variant,
-    secret: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+pub(crate) fn signing_key(variant: Variant, secret: &[u8]) -> Result<SecureVec, &'static str> {
     let secret = secret.trim_ascii();
     if secret.is_empty() {
         return Err("settings.signing_secret: the secret is not set");
@@ -359,7 +356,7 @@ pub(crate) fn signing_key(
         return Err("settings.signing_secret: the secret is not UTF-8");
     }
     match variant {
-        Variant::Twilio => Ok(Zeroizing::new(secret.to_vec())),
+        Variant::Twilio => Ok(SecureVec::from(secret)),
         Variant::StandardWebhooks => signature::standard_webhooks_key(secret).ok_or(
             "settings.signing_secret: the secret is not a standard-webhooks secret (base64, optionally `whsec_`-prefixed)",
         ),
@@ -420,13 +417,13 @@ pub(crate) enum Judged {
 pub(crate) struct WebhookSignature {
     config: Config,
     /// The signing key (the trimmed token, or the decoded Standard Webhooks key), wiped on drop.
-    key: Zeroizing<Vec<u8>>,
+    key: SecureVec,
     /// `twilio` only: the configured origin with its scheme's default port added (if absent) or
     /// removed (if present), the other URL form Twilio's reference validators accept.
     alt_origin: Option<String>,
     /// The bag as `open` read it, when its secret was a 1.5 literal: what `settled` hands back with
     /// the LIFT. Wiped on drop (it holds the literal).
-    literal_bag: Option<Zeroizing<Vec<u8>>>,
+    literal_bag: Option<SecureVec>,
 }
 
 impl std::fmt::Debug for WebhookSignature {
@@ -438,11 +435,7 @@ impl std::fmt::Debug for WebhookSignature {
 }
 
 impl WebhookSignature {
-    fn new(
-        config: Config,
-        key: Zeroizing<Vec<u8>>,
-        literal_bag: Option<Zeroizing<Vec<u8>>>,
-    ) -> Self {
+    fn new(config: Config, key: SecureVec, literal_bag: Option<SecureVec>) -> Self {
         let alt_origin = config
             .origin
             .as_deref()
@@ -642,7 +635,7 @@ impl Open for WebhookSignature {
         let (settings, bag) = config.with(|bytes| {
             let settings = Settings::parse(bytes).map_err(config_refusal)?;
             let bag = matches!(settings.signing_secret, SigningSecret::Literal(_))
-                .then(|| Zeroizing::new(bytes.to_vec()));
+                .then(|| SecureVec::from(bytes));
             Ok::<_, Fail>((settings, bag))
         })?;
         let (config, secret) = settings.split();
@@ -652,7 +645,7 @@ impl Open for WebhookSignature {
                 signing_key(config.variant, &secret[..]).map_err(config_refusal)?
             }
             SigningSecret::Literal(text) => {
-                let text = Zeroizing::new(text.into_bytes());
+                let text = SecureVec::from(text.into_bytes());
                 h.log(
                     level::INFO,
                     "webhook-signature: a literal signing_secret was read; core lifts it into a secret file",

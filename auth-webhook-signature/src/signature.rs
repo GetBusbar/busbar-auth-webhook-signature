@@ -10,9 +10,9 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt};
+use busbar_plugin_abi::secure::SecureVec;
 use percent_encoding::percent_decode;
 use std::cell::RefCell;
-use zeroize::Zeroizing;
 
 /// Per-thread reused working buffers of one signature judgment, so a request allocates none of them
 /// once its thread is warm. They only ever hold request data (never the key) and are emptied before
@@ -330,10 +330,10 @@ pub fn body_sha256_matches(h: &Host, body: &[u8], expected_hex: &[u8]) -> Result
 /// ASCII whitespace is trimmed first, then the prefix stripped. `None` = not base64, or empty. The key
 /// is decoded into a buffer sized once and wiped on drop (auth material is zeroised).
 #[must_use]
-pub(crate) fn standard_webhooks_key(secret: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn standard_webhooks_key(secret: &[u8]) -> Option<SecureVec> {
     let secret = secret.trim_ascii();
     let b64 = secret.strip_prefix(b"whsec_").unwrap_or(secret);
-    let mut key = Zeroizing::new(vec![0u8; b64.len() / 4 * 3 + 3]);
+    let mut key = SecureVec::zeroed(b64.len() / 4 * 3 + 3);
     let len = STANDARD.decode_slice(b64, &mut key[..]).ok()?;
     key.truncate(len);
     (len != 0).then_some(key)
