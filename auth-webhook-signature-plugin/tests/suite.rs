@@ -16,7 +16,6 @@ use base64::Engine as _;
 use busbar_auth_webhook_signature::PLUGIN;
 use busbar_plugin_abi::auth::BAD_CREDENTIAL;
 use busbar_plugin_abi::fail::refused::{R_CONFIG, R_REPLAYED};
-use busbar_plugin_abi::records::core_cfg;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::suites::{self, AuthCase, AuthIn, Expect, MigrateExpect};
 use busbar_plugin_test::FakeNeeds;
@@ -555,19 +554,17 @@ fn the_secret_prefix_and_the_configured_tolerance() {
 
 // ---- settings: the migration of `open` ----
 
-/// A 1.5 bag held the signing secret as a literal string: `open` reads it, serves, and answers the same
-/// bag plus `CORE_CFG(LIFT)` for the secret's position, so core files it as a secret and writes a reference.
+/// A literal signing secret is no shape this plugin takes: the plugin did not exist in 1.5.5, so there
+/// is no older bag to convert (ARC-5, PRD-8). An upgrade boot leaves a string at the secret's
+/// position, and `open` refuses it `R_CONFIG` (DES-WEBHOOK-SIG-5 r3).
 #[test]
-fn a_literal_1_5_signing_secret_is_served_and_lifted() {
+fn a_literal_signing_secret_is_refused() {
     const BAG: &[u8] = br#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":"twilio-auth-token"}"#;
     suites::migrate(
         &PLUGIN,
         BAG,
         FakeNeeds::new(),
-        MigrateExpect::Settled {
-            config: Some(BAG),
-            core_cfg: &[(core_cfg::LIFT, "", br#""/signing_secret""#)],
-        },
+        MigrateExpect::Refused(R_CONFIG),
     );
 }
 
@@ -608,6 +605,7 @@ fn settings_in_no_known_shape_are_refused() {
         br#"{"variant":"stripe","signing_secret":{"env":"X"}}"#,
         br#"{"variant":"standard-webhooks"}"#,
         br#"{"variant":"standard-webhooks","signing_secret":""}"#,
+        br#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":"x"}"#,
     ] {
         suites::migrate(
             &PLUGIN,

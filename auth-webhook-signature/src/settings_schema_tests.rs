@@ -11,7 +11,7 @@ mod settings_profile;
 use super::*;
 
 /// The secret the cases add when they state none (the schema and the parser both require one).
-const SECRET: &str = r#""signing_secret":"secret""#;
+const SECRET: &str = r#""signing_secret":{"$secret":1}"#;
 
 /// `settings` (a JSON object's text) with [`SECRET`] added when it names no signing secret.
 /// Anything that is not an object is returned as it is.
@@ -88,9 +88,9 @@ fn settings_schema_matches_the_settings_parser() {
     check(&cases);
 }
 
-/// The signing secret: a bound reference or a 1.5 literal string, required, and nothing else.
+/// The signing secret: a bound reference, required, and nothing else (no literal string).
 #[test]
-fn settings_schema_takes_the_signing_secret_as_a_reference_or_a_literal() {
+fn settings_schema_takes_the_signing_secret_as_a_reference() {
     let standard = |secret: Option<&str>| match secret {
         None => r#"{"variant":"standard-webhooks"}"#.to_string(),
         Some(secret) => format!(r#"{{"variant":"standard-webhooks","signing_secret":{secret}}}"#),
@@ -99,7 +99,7 @@ fn settings_schema_takes_the_signing_secret_as_a_reference_or_a_literal() {
         (standard(None), false),
         (
             standard(Some(r#""whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw""#)),
-            true,
+            false,
         ),
         (standard(Some(r#"{"$secret": 1}"#)), true),
         (standard(Some(r#"{"$secret": 65535}"#)), true),
@@ -169,7 +169,7 @@ fn settings_schema_integer_tokens_match_native_parser() {
     assert_eq!(schema["x-busbar-settings-profile"], "integer-token-v1");
     for (pointer, template, integer, kind) in [(
         r#"/properties/tolerance_secs"#,
-        r#"{"variant":"standard-webhooks","signing_secret":"s","tolerance_secs":TOKEN}"#,
+        r#"{"variant":"standard-webhooks","signing_secret":{"$secret":1},"tolerance_secs":TOKEN}"#,
         "1",
         "unsigned",
     )] {
