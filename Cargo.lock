@@ -227,8 +227,7 @@ dependencies = [
  "form_urlencoded",
  "jsonschema",
  "percent-encoding",
- "serde",
- "serde_json",
+ "sonic-rs",
 ]
 
 [[package]]

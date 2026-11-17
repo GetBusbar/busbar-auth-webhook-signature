@@ -60,6 +60,9 @@ deny = [
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "dlopen2", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "sharedlib", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    # DEP-3 (JSON is sonic-rs): serde_json enters only under jsonschema, reached by test schema validation
+    # through testing/settings/integer_token.rs, and under core's own crates until their S2-JSON-DENY.
+    { crate = "serde_json", wrappers = ["jsonschema", "jsonschema-value", "referencing", "busbar-contract", "busbar-plugin-loader"], reason = "JSON is sonic-rs (DEP-3)" },
     { crate = "shared_library", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "openssl", reason = "TLS is rustls (core-only); no OpenSSL anywhere in the fleet" },
     { crate = "openssl-sys", reason = "TLS is rustls (core-only); no OpenSSL anywhere in the fleet" },
