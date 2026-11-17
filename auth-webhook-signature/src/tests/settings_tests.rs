@@ -6,6 +6,27 @@ use super::*;
 
 const SECRET: &str = r#""signing_secret":"twilio-auth-token""#;
 
+#[test]
+fn signing_keys_use_shared_byte_custody_without_a_length_cap() {
+    let token = "t".repeat(17 * 1024);
+    let key: busbar_plugin_abi::secure::SecureVec =
+        signing_key(Variant::Twilio, token.as_bytes()).expect("a long token");
+    assert_eq!(key.as_slice(), token.as_bytes());
+    for (encoded, decoded) in [
+        (&b"whsec_Zg=="[..], &b"f"[..]),
+        (b"Zm8=", b"fo"),
+        (b" Zm9v\n", b"foo"),
+    ] {
+        let key: busbar_plugin_abi::secure::SecureVec =
+            signing_key(Variant::StandardWebhooks, encoded).expect("a base64 key");
+        assert_eq!(key.as_slice(), decoded);
+    }
+    // A decoder may write complete groups before refusing a malformed suffix.
+    for malformed in [&b"Zm9v!!!!"[..], b"Zg=", b"Zh==", b"whsec_"] {
+        assert!(signing_key(Variant::StandardWebhooks, malformed).is_err());
+    }
+}
+
 fn parse(text: &str) -> Result<Settings, &'static str> {
     Settings::parse(text.as_bytes())
 }
