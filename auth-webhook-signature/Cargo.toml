@@ -28,8 +28,6 @@ serde_json = { workspace = true }
 # with `percent-encoding` (the crate form_urlencoded is built on).
 form_urlencoded = { workspace = true }
 percent-encoding = { workspace = true }
-# The signing key is wiped on drop (BUSBAR-1.6.0.md THE DESIGN §6: "auth material is zeroised").
-zeroize = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
