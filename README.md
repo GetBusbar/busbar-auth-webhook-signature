@@ -44,7 +44,7 @@ Variants:
 ### Secret
 
 The signing secret (for `twilio` the account auth token, for `standard-webhooks` the base64 `whsec_`
-secret) is the settings' `signing_secret`, a secret reference core resolves for the plugin (`D_SECRET_PATH`); a 1.5 bag held it as a literal string, which `open` reads and hands back with `CORE_CFG(LIFT)` so core files it as a secret. Surrounding ASCII
+secret) is the settings' `signing_secret`, a secret reference core resolves for the plugin (`D_SECRET_PATH`), such as `{env: NAME}` or `{file: PATH}`. A literal secret is refused at open: the plugin did not exist in 1.5.5, so there is no older settings shape to convert. Surrounding ASCII
 whitespace is trimmed first (then `whsec_` is stripped); a secret empty after that is refused at open. A reload is a new open: a rotated secret is a new instance, and a refused
 open leaves the instance that was serving in place. It is
 never logged or echoed.

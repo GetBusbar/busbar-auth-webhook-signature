@@ -20,14 +20,12 @@
 //! `standard-webhooks` request additionally answers `STRIP` for `webhook-id` and `webhook-timestamp`, the
 //! two lines of its signature core does not strip by declaration.
 //!
-//! ## `open` is the migration
+//! ## The signing secret is a reference
 //!
 //! The signing secret is the settings' `signing_secret`: a secret reference core bound to
-//! `{"$secret": n}`, resolved by `need::secret` in `open`. A 1.5 bag held it as a literal string; `open`
-//! reads that literal, serves, and answers through `Open::settled` the same bag plus `CORE_CFG(LIFT)` for
-//! `/signing_secret`, so core writes the literal to a private secret file and replaces the slot with a
-//! reference. A reload is a new `open`: a rotated secret is a new instance, the old one serving until
-//! the swap.
+//! `{"$secret": n}`, resolved by `need::secret` in `open`. A literal secret is refused `R_CONFIG`: the
+//! plugin did not exist in 1.5.5, so it has no older settings shape to convert (ARC-5, PRD-8). A
+//! reload is a new `open`: a rotated secret is a new instance, the old one serving until the swap.
 //!
 //! The MACs and digests are the host's (`HostExt`); the crate holds no `unsafe`.
 
@@ -60,7 +58,7 @@ use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::host::{level, Host, HostExt};
 use busbar_plugin_abi::need::{need, ChainBytes, SecretHandle};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{core_cfg, settled, tag, Full, Out, Writer};
+use busbar_plugin_abi::records::{tag, Out, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::types::Pair;
 use busbar_plugin_abi::Auth;
@@ -95,8 +93,8 @@ pub(crate) const MAX_REPLAY_KEY: usize = 256;
 /// The settings position that holds the signing secret (`D_SECRET_PATH`, JSON Pointer).
 pub(crate) const SECRET_PATH: &str = "/signing_secret";
 
-/// JSON Schema for the settings document, embedded in the describe answer. It covers every shape
-/// `check` accepts: the bound reference (`{"$secret": n}`) and the 1.5 literal string.
+/// JSON Schema for the settings document, embedded in the describe answer. It covers the one shape
+/// `check` accepts, with the signing secret a bound reference (`{"$secret": n}`).
 const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
 
 /// Which sender's algorithm a configured instance checks.
@@ -136,33 +134,15 @@ impl Variant {
     }
 }
 
-/// A reference core bound at the secret position: `{"$secret": n}` (IF §12.7).
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// A reference core bound at the secret position: `{"$secret": n}` (IF §12.7). The handle is read as
+/// any `u64`; one outside 1..=65535 is refused by [`Settings::parse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Bound {
-    handle: u32,
-}
-
-/// The signing secret as the settings hold it.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) enum SigningSecret {
-    /// A bound reference, resolved by a `SECRET` Need.
-    Reference(Bound),
-    /// A 1.5 literal, read as it stands and lifted by core (`CORE_CFG(LIFT)`).
-    Literal(String),
-}
-
-impl std::fmt::Debug for SigningSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the literal.
-        match self {
-            SigningSecret::Reference(_) => f.write_str("SigningSecret::Reference"),
-            SigningSecret::Literal(_) => f.write_str("SigningSecret::Literal"),
-        }
-    }
+    handle: u64,
 }
 
 /// The settings document, one JSON object.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
     /// The sender's algorithm.
     pub variant: Variant,
@@ -181,7 +161,20 @@ pub(crate) struct Settings {
     pub subject: Option<String>,
     /// The shared signing secret (for `twilio`, the account's auth token; for `standard-webhooks`, the
     /// `whsec_` secret).
-    pub signing_secret: SigningSecret,
+    pub signing_secret: Bound,
+}
+
+impl std::fmt::Debug for Settings {
+    /// Which members are set, never their text: the origin, subject and handle stay out of every
+    /// formatted line.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("variant", &self.variant)
+            .field("origin", &self.origin.is_some())
+            .field("tolerance_secs", &self.tolerance_secs.is_some())
+            .field("subject", &self.subject.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The settings that stay with an instance: everything but the signing secret.
@@ -221,20 +214,14 @@ impl Settings {
         if s.subject.as_deref() == Some("") {
             return Err("settings.subject: must not be empty");
         }
-        match &s.signing_secret {
-            SigningSecret::Reference(bound) if !(1..=65_535).contains(&bound.handle) => {
-                return Err("settings.signing_secret: not a secret reference");
-            }
-            SigningSecret::Literal(text) if text.trim_ascii().is_empty() => {
-                return Err("settings.signing_secret: must not be empty");
-            }
-            _ => {}
+        if !(1..=65_535).contains(&s.signing_secret.handle) {
+            return Err("settings.signing_secret: not a secret reference");
         }
         Ok(s)
     }
 
     /// The instance's settings and its signing secret, apart.
-    fn split(self) -> (Config, SigningSecret) {
+    fn split(self) -> (Config, Bound) {
         let subject = self
             .subject
             .unwrap_or_else(|| format!("webhook-signature:{}", self.variant.name()));
@@ -371,9 +358,6 @@ pub(crate) struct WebhookSignature {
     /// `twilio` only: the configured origin with its scheme's default port added (if absent) or
     /// removed (if present), the other URL form Twilio's reference validators accept.
     alt_origin: Option<String>,
-    /// The bag as `open` read it, when its secret was a 1.5 literal: what `settled` hands back with
-    /// the LIFT. Wiped on drop (it holds the literal).
-    literal_bag: Option<SecureVec>,
 }
 
 impl std::fmt::Debug for WebhookSignature {
@@ -385,7 +369,7 @@ impl std::fmt::Debug for WebhookSignature {
 }
 
 impl WebhookSignature {
-    fn new(config: Config, key: SecureVec, literal_bag: Option<SecureVec>) -> Self {
+    fn new(config: Config, key: SecureVec) -> Self {
         let alt_origin = config
             .origin
             .as_deref()
@@ -394,7 +378,6 @@ impl WebhookSignature {
             config,
             key,
             alt_origin,
-            literal_bag,
         }
     }
 
@@ -581,52 +564,21 @@ fn push_hex(key: &mut String, bytes: &[u8]) {
 }
 
 impl Open for WebhookSignature {
-    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let (settings, bag) = config.with(|bytes| {
-            let settings = Settings::parse(bytes).map_err(config_refusal)?;
-            let bag = matches!(settings.signing_secret, SigningSecret::Literal(_))
-                .then(|| SecureVec::from(bytes));
-            Ok::<_, Fail>((settings, bag))
-        })?;
-        let (config, secret) = settings.split();
-        let key = match secret {
-            SigningSecret::Reference(bound) => {
-                let secret = need::secret(SecretHandle(bound.handle)).await?;
-                signing_key(config.variant, &secret[..]).map_err(config_refusal)?
-            }
-            SigningSecret::Literal(text) => {
-                let text = SecureVec::from(text.into_bytes());
-                h.log(
-                    level::INFO,
-                    "webhook-signature: a literal signing_secret was read; core lifts it into a secret file",
-                );
-                signing_key(config.variant, &text[..]).map_err(config_refusal)?
-            }
-        };
-        Ok(WebhookSignature::new(config, key, bag))
+    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+        let settings = config.with(|bytes| Settings::parse(bytes).map_err(config_refusal))?;
+        let (config, bound) = settings.split();
+        // Settings::parse admitted only a handle in 1..=65535.
+        let handle = u32::try_from(bound.handle)
+            .map_err(|_| config_refusal("settings.signing_secret: not a secret reference"))?;
+        let secret = need::secret(SecretHandle(handle)).await?;
+        let key = signing_key(config.variant, &secret[..]).map_err(config_refusal)?;
+        Ok(WebhookSignature::new(config, key))
     }
 
-    /// The bag as read plus `CORE_CFG(LIFT)` for the signing secret, when it was a 1.5 literal; nothing
-    /// when it already was a reference (the bag was canonical).
-    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
-        match &self.literal_bag {
-            Some(bag) => {
-                settled::config(w, &bag[..])?;
-                let pointer = format!("\"{SECRET_PATH}\"");
-                settled::core_cfg(w, core_cfg::LIFT, "", pointer.as_bytes())
-            }
-            None => Ok(()),
-        }
-    }
-
-    /// DRY_RUN: every settings shape `open` takes. A literal secret is checked as `open` will use it; a
-    /// reference is resolved only by `open`. No endpoint is opened or fetched.
+    /// DRY_RUN: the one settings shape `open` takes. The reference is resolved only by `open`. No
+    /// endpoint is opened or fetched.
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        let settings = Settings::parse(config).map_err(config_refusal)?;
-        if let SigningSecret::Literal(text) = &settings.signing_secret {
-            signing_key(settings.variant, text.as_bytes()).map_err(config_refusal)?;
-        }
-        Ok(())
+        Settings::parse(config).map(|_| ()).map_err(config_refusal)
     }
 
     fn describe(d: &mut Describe<'_>) {

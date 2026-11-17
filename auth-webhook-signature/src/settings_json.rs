@@ -19,14 +19,15 @@
 
 use sonic_rs::{JsonType, JsonValueTrait, LazyValue};
 
-use crate::{Bound, Settings, SigningSecret, Variant};
+use crate::{Bound, Settings, Variant};
 
 /// The nesting depth refused (the outer container is depth 1), and the text that refuses it: the
 /// limit serde_json's recursion check sets.
 const MAX_DEPTH: usize = 128;
 
 const NOT_WELL_FORMED: &str = "settings: not well-formed JSON";
-const NOT_AN_OBJECT: &str = "settings: must be a JSON object";
+const NOT_AN_OBJECT: &str =
+    "settings: must be a JSON object with variant and signing_secret; see the plugin README";
 const WRONG_TYPE: &str = "settings: a value has the wrong type";
 const SET_TWICE: &str = "settings: a key is set twice";
 const UNKNOWN_KEY: &str = "settings: an unknown key is set; the keys are `variant`, `origin`, `tolerance_secs`, `subject` and `signing_secret`";
@@ -35,7 +36,9 @@ const TOLERANCE_RANGE: &str = "settings.tolerance_secs: out of range, a count of
 const VARIANT_REQUIRED: &str = "settings.variant: required, `twilio` or `standard-webhooks`";
 const VARIANT_UNKNOWN: &str = "settings.variant: must be `twilio` or `standard-webhooks`";
 const SECRET_REQUIRED: &str = "settings.signing_secret: required";
-const SECRET_SHAPE: &str = "settings.signing_secret: must be a secret reference or a string";
+/// The refusal of a signing secret that is not a reference, with the remedy: the `env` and `file`
+/// shorthands are the ones busbar-secret-env and busbar-secret-file declare (DES-WEBHOOK-SIG-5 r3 §3).
+const NOT_A_REFERENCE: &str = "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}; a literal secret is not accepted";
 
 /// The settings document as its members state it; the cross-field rules are the caller's.
 ///
@@ -182,16 +185,13 @@ fn tolerance(token: &str) -> Result<u64, &'static str> {
     }
 }
 
-/// `signing_secret`: a bound reference (an object of exactly one member, `$secret`, a handle that
-/// fits a `u32`), or a literal string.
-fn secret_of(value: &LazyValue<'_>) -> Result<SigningSecret, &'static str> {
+/// `signing_secret`: a bound reference, an object of exactly one member, `$secret`, holding a `u64`
+/// token (its range is [`crate::Settings::parse`]'s). Any other value is refused; a string's text is
+/// never read.
+fn secret_of(value: &LazyValue<'_>) -> Result<Bound, &'static str> {
     match value.get_type() {
-        JsonType::String => value
-            .as_str()
-            .map(|text| SigningSecret::Literal(text.to_owned()))
-            .ok_or(SECRET_SHAPE),
-        JsonType::Object => bound(value.as_raw_str()).map(SigningSecret::Reference),
-        _ => Err(SECRET_SHAPE),
+        JsonType::Object => bound(value.as_raw_str()),
+        _ => Err(NOT_A_REFERENCE),
     }
 }
 
@@ -199,17 +199,15 @@ fn bound(raw: &str) -> Result<Bound, &'static str> {
     let mut members = sonic_rs::to_object_iter(raw);
     let (key, handle) = match members.next() {
         Some(entry) => entry.map_err(|_| NOT_WELL_FORMED)?,
-        None => return Err(SECRET_SHAPE),
+        None => return Err(NOT_A_REFERENCE),
     };
     if members.next().is_some() || key.as_ref() != "$secret" {
-        return Err(SECRET_SHAPE);
+        return Err(NOT_A_REFERENCE);
     }
     if handle.get_type() != JsonType::Number {
-        return Err(SECRET_SHAPE);
+        return Err(NOT_A_REFERENCE);
     }
     sonic_rs::from_str::<u64>(handle.as_raw_str())
-        .ok()
-        .and_then(|handle| u32::try_from(handle).ok())
         .map(|handle| Bound { handle })
-        .ok_or(SECRET_SHAPE)
+        .map_err(|_| NOT_A_REFERENCE)
 }
