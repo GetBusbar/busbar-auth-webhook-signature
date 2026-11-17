@@ -53,6 +53,7 @@
 pub(crate) mod signature;
 
 mod config;
+mod settings_json;
 
 use busbar_plugin_abi::auth::{self, AuthReq};
 use busbar_plugin_abi::fail::{refused, Fail};
@@ -63,7 +64,6 @@ use busbar_plugin_abi::records::{core_cfg, settled, tag, Full, Out, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::types::Pair;
 use busbar_plugin_abi::Auth;
-use serde::Deserialize;
 
 #[cfg(test)]
 #[path = "settings_schema_tests.rs"]
@@ -100,8 +100,7 @@ pub(crate) const SECRET_PATH: &str = "/signing_secret";
 const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
 
 /// Which sender's algorithm a configured instance checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Variant {
     /// Twilio: HMAC-SHA1 over the full URL plus the sorted POST form parameters, base64, in
     /// `X-Twilio-Signature`.
@@ -111,6 +110,15 @@ pub(crate) enum Variant {
 }
 
 impl Variant {
+    /// The variant a settings `variant` names, if it names one.
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "twilio" => Some(Variant::Twilio),
+            "standard-webhooks" => Some(Variant::StandardWebhooks),
+            _ => None,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Variant::Twilio => "twilio",
@@ -129,16 +137,13 @@ impl Variant {
 }
 
 /// A reference core bound at the secret position: `{"$secret": n}` (IF §12.7).
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Bound {
-    #[serde(rename = "$secret")]
     handle: u32,
 }
 
 /// The signing secret as the settings hold it.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum SigningSecret {
     /// A bound reference, resolved by a `SECRET` Need.
     Reference(Bound),
@@ -157,8 +162,7 @@ impl std::fmt::Debug for SigningSecret {
 }
 
 /// The settings document, one JSON object.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
     /// The sender's algorithm.
     pub variant: Variant,
@@ -169,14 +173,11 @@ pub(crate) struct Settings {
     /// added or removed (`:443` for `https`/`wss`, `:80` for `http`/`ws`) also verifies, as Twilio's
     /// reference validators accept. Configuration rather than read off the request, because the
     /// sender signs the URL it was given, not whatever authority a front proxy forwards.
-    #[serde(default)]
     pub origin: Option<String>,
     /// `standard-webhooks` only: the allowed distance, in seconds, between `webhook-timestamp` and
     /// now, either direction. Default [`DEFAULT_TOLERANCE_SECS`].
-    #[serde(default)]
     pub tolerance_secs: Option<u64>,
     /// The identity a verified request is attributed to. Default `webhook-signature:<variant>`.
-    #[serde(default)]
     pub subject: Option<String>,
     /// The shared signing secret (for `twilio`, the account's auth token; for `standard-webhooks`, the
     /// `whsec_` secret).
@@ -196,16 +197,7 @@ pub(crate) struct Config {
 impl Settings {
     /// Parse and check a settings document.
     pub fn parse(settings: &[u8]) -> Result<Self, &'static str> {
-        // A derived struct also decodes from a JSON array, positionally; the document is an object.
-        if !is_json_object(settings) {
-            return Err(
-                match serde_json::from_slice::<serde::de::IgnoredAny>(settings) {
-                    Ok(_) => "settings: must be a JSON object",
-                    Err(e) => decode_refusal(&e),
-                },
-            );
-        }
-        let s: Settings = serde_json::from_slice(settings).map_err(|e| decode_refusal(&e))?;
+        let s = settings_json::read(settings)?;
         match s.variant {
             Variant::Twilio => {
                 let Some(origin) = &s.origin else {
@@ -256,48 +248,6 @@ impl Settings {
             self.signing_secret,
         )
     }
-}
-
-/// A settings decode error as a refusal line. The decoder's text is read only to tell the cases
-/// apart and is never returned: a data error quotes the offending value. An unknown key cannot be
-/// named in a `&'static str`, so the line lists the keys.
-fn decode_refusal(e: &serde_json::Error) -> &'static str {
-    use serde_json::error::Category;
-    match e.classify() {
-        // serde_json reports a number beyond any representation as a syntax error.
-        Category::Syntax if e.to_string().starts_with("number out of range") => {
-            "settings: a number is out of range"
-        }
-        Category::Syntax | Category::Eof | Category::Io => "settings: not well-formed JSON",
-        Category::Data => {
-            let text = e.to_string();
-            if text.starts_with("missing field `variant`") {
-                "settings.variant: required, `twilio` or `standard-webhooks`"
-            } else if text.starts_with("missing field `signing_secret`") {
-                "settings.signing_secret: required"
-            } else if text.starts_with("unknown variant") {
-                "settings.variant: must be `twilio` or `standard-webhooks`"
-            } else if text.starts_with("duplicate field") {
-                "settings: a key is set twice"
-            } else if text.starts_with("invalid value: integer") {
-                "settings.tolerance_secs: out of range, a count of seconds from 0"
-            } else if text.starts_with("unknown field") {
-                "settings: an unknown key is set; the keys are `variant`, `origin`, `tolerance_secs`, `subject` and `signing_secret`"
-            } else if text.starts_with("data did not match any variant") {
-                "settings.signing_secret: must be a secret reference or a string"
-            } else {
-                "settings: a value has the wrong type"
-            }
-        }
-    }
-}
-
-/// Whether the document's first token (after JSON whitespace) opens an object.
-fn is_json_object(settings: &[u8]) -> bool {
-    settings
-        .iter()
-        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-        == Some(&b'{')
 }
 
 /// `scheme://authority`, nothing after the authority.

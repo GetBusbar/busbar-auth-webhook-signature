@@ -22,8 +22,8 @@ crate-type = ["rlib"]
 [dependencies]
 busbar-plugin-abi = { workspace = true }
 base64 = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
+# The settings document is read with sonic-rs (DEP-3), at boot only.
+sonic-rs = { workspace = true }
 # The twilio form body is decoded by `form_urlencoded`; its strict-escape and UTF-8 check decodes
 # with `percent-encoding` (the crate form_urlencoded is built on).
 form_urlencoded = { workspace = true }
@@ -32,8 +32,6 @@ percent-encoding = { workspace = true }
 [dev-dependencies]
 # Schema validation in tests, through testing/settings/integer_token.rs only (no test names serde_json).
 jsonschema = { workspace = true }
-# The settings tests and the schema profile read JSON with sonic-rs (DEP-3).
-sonic-rs = { workspace = true }
 
 [lints]
 workspace = true
