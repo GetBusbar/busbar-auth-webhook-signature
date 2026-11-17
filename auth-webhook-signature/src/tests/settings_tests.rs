@@ -192,6 +192,35 @@ fn settings_refusals_follow_document_order() {
     );
 }
 
+/// The whole document is judged well-formed, and nested below 128, before any member is (DES §4.4):
+/// a malformed tail outranks an earlier unknown key, and a value nested 128 deep is refused as
+/// not well-formed whatever key holds it. A 10,000-deep document is refused, not a stack overflow.
+#[test]
+fn the_document_is_judged_well_formed_and_shallow_before_its_members() {
+    const NOT_WELL_FORMED: &str = "settings: not well-formed JSON";
+    let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    assert_eq!(parse(r#"{"x":1,"variant":"#).err(), Some(NOT_WELL_FORMED));
+    assert_eq!(
+        parse(&nested(127)).err(),
+        Some("settings: must be a JSON object"),
+        "127 deep is within the limit"
+    );
+    for document in [
+        nested(128),
+        nested(10_000),
+        format!(
+            r#"{{"x":{},"variant":"standard-webhooks","signing_secret":{{"$secret":1}}}}"#,
+            nested(10_000)
+        ),
+        format!(
+            r#"{{"subject":{},"variant":"standard-webhooks","signing_secret":{{"$secret":1}}}}"#,
+            nested(128)
+        ),
+    ] {
+        assert_eq!(parse(&document).err(), Some(NOT_WELL_FORMED));
+    }
+}
+
 /// The two shapes of the signing secret, and what `split` keeps apart.
 #[test]
 fn the_signing_secret_is_a_bound_reference_or_a_literal() {
