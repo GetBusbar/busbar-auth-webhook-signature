@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_auth_webhook_signature::PLUGIN;
 use busbar_plugin_abi::auth::BAD_CREDENTIAL;
-use busbar_plugin_abi::fail::refused::{R_CONFIG, R_REPLAYED};
+use busbar_plugin_abi::fail::refused::R_CONFIG;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::suites::{self, AuthCase, AuthIn, Expect, MigrateExpect};
 use busbar_plugin_test::FakeNeeds;
@@ -334,8 +334,9 @@ fn standard_webhooks_deliveries_are_identified_or_refused() {
     let twilio_only = [line("x-twilio-signature", "AAAAAAAAAAAAAAAAAAAAAAAAAAA=")];
 
     // Every accepted request below is one delivery (one `webhook-id` and `webhook-timestamp`, so one
-    // replay key), and the suite's kernel side admits a replay claim once per run (the adapter turns a lost
-    // claim into `R_REPLAYED`, plugin-loader adapters/auth.rs `admit`). So each is its own suite run.
+    // replay key). The replay claim is the kernel's, not the suite's (busbar 8c440e3c71, e1eff395b0: the
+    // suite reports the raw one-call answer), so each is still run alone only to keep every case a first
+    // delivery.
     let accepted = [
         AuthCase {
             req: request("POST", "/v1/webhooks/inbound", "", &all, SW_BODY, SW_NOW),
@@ -498,14 +499,15 @@ fn standard_webhooks_deliveries_are_identified_or_refused() {
             ),
             expect: Expect::NotMine,
         },
-        // The accepted delivery again, its padded-timestamp form included: the same replay key, a replay.
+        // The accepted delivery again, its padded-timestamp form included: the plugin identifies it again
+        // (one replay key); refusing the second claim of that key is the kernel's replay check.
         AuthCase {
             req: request("POST", "/v1/webhooks/inbound", "", &all, SW_BODY, SW_NOW),
-            expect: Expect::Rejected(R_REPLAYED),
+            expect: Expect::Subject(SENDER),
         },
         AuthCase {
             req: request("POST", "/v1/webhooks/inbound", "", &padded, SW_BODY, SW_NOW),
-            expect: Expect::Rejected(R_REPLAYED),
+            expect: Expect::Subject(SENDER),
         },
     ];
     suites::auth(&PLUGIN, SW_SETTINGS, needs_with(SW_SECRET), &cases);

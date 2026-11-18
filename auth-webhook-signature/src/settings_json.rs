@@ -46,8 +46,11 @@ const NOT_A_REFERENCE: &str = "settings.signing_secret: must be a secret referen
 /// The refusal line of the first rule the document breaks.
 pub(crate) fn read(bytes: &[u8]) -> Result<Settings, &'static str> {
     // Every error of this read is the document's syntax (it reads from memory, into no type), so
-    // each one is the same line whatever sonic-rs calls it.
-    let document: LazyValue<'_> = sonic_rs::from_slice(bytes).map_err(|_| NOT_WELL_FORMED)?;
+    // each one is the same line whatever sonic-rs calls it. The bytes are checked as UTF-8 first:
+    // sonic-rs's lazy reader takes its raw text as UTF-8 unchecked (a debug assertion only), so
+    // invalid bytes must never reach it.
+    let text = std::str::from_utf8(bytes).map_err(|_| NOT_WELL_FORMED)?;
+    let document: LazyValue<'_> = sonic_rs::from_str(text).map_err(|_| NOT_WELL_FORMED)?;
     within_depth(document.as_raw_str(), 0)?;
     if document.get_type() != JsonType::Object {
         return Err(NOT_AN_OBJECT);
