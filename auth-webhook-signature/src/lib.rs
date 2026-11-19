@@ -55,7 +55,6 @@ pub(crate) mod signature;
 mod config;
 mod settings_json;
 
-use std::fmt::Write as _;
 use std::sync::{Mutex, PoisonError};
 
 use busbar_plugin_abi::auth::{self, AuthReq};
@@ -253,13 +252,27 @@ pub(crate) struct ReplayKey {
 }
 
 impl ReplayKey {
-    /// `<form>/<ts>/`, the head every key form starts with. The longest is 46 bytes: it always fits.
+    /// `<form>/<ts>/`, the head every key form starts with, `ts` in decimal. The longest is 46
+    /// bytes: it always fits.
     fn head(form: &str, ts: u64) -> Self {
         let mut key = ReplayKey {
             bytes: [0; MAX_REPLAY_KEY],
             len: 0,
         };
-        let _ = write!(key, "{form}/{ts}/");
+        let mut digits = [b'0'; 20];
+        let mut at = digits.len();
+        let mut rest = ts;
+        loop {
+            at -= 1;
+            digits[at] = HEX[(rest % 10) as usize];
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        for part in [form.as_bytes(), b"/", &digits[at..], b"/"] {
+            let _ = key.push(part);
+        }
         key
     }
 
@@ -280,12 +293,6 @@ impl ReplayKey {
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
-    }
-}
-
-impl std::fmt::Write for ReplayKey {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.push(s.as_bytes()).ok_or(std::fmt::Error)
     }
 }
 
