@@ -3,8 +3,25 @@
 //! them (HMAC-SHA1 and HMAC-SHA256 by the host) are exercised end to end, against the published
 //! vectors, by the SDK auth suite (`auth-webhook-signature-plugin/tests/suite.rs`).
 
-use super::messages::{self, TAG_MAX};
 use super::*;
+
+/// The `twilio` signed message of `url` and an optional form `body`, as production builds it,
+/// under the URL's own origin.
+fn twilio(url: &Url<'_>, form: Option<&[u8]>) -> Result<Vec<u8>, &'static str> {
+    let room = url.origin.len();
+    twilio_message(room, url, form)
+        .map(|mut message| under(&mut message, room, url.origin).to_vec())
+}
+
+/// A presented tag decoded onto the stack.
+fn tag(b64: &[u8]) -> Option<Vec<u8>> {
+    Tag::decode(b64).map(|tag| tag.bytes().to_vec())
+}
+
+/// The timestamp a `webhook-timestamp` value states, as the verifier reads it.
+fn timestamp(value: &[u8]) -> Option<u64> {
+    parse_timestamp(value.trim_ascii())
+}
 
 /// Twilio's published request-validation example (its docs and every official helper library's
 /// tests): this URL, these POST parameters.
@@ -24,9 +41,18 @@ fn url() -> Url<'static> {
 }
 
 /// An `application/x-www-form-urlencoded` body as Twilio signs it, decoded the plain, owned way:
-/// each `name=value` pair percent-decoded (`+` is a space), in body order. `None` = not a form body.
+/// each `name=value` pair percent-decoded (`+` is a space), in body order. `None` = not a form body:
+/// a `%` that does not open two hex digits, or decoded bytes that are not UTF-8. This is the
+/// reference the production decoder (one strict pass of its own) must agree with.
 fn form_params(body: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-    form_body_is_text(body).then(|| {
+    let strict = body.iter().enumerate().all(|(at, b)| {
+        *b != b'%'
+            || body
+                .get(at + 1..at + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    });
+    let text = strict && percent_encoding::percent_decode(body).decode_utf8().is_ok();
+    text.then(|| {
         form_urlencoded::parse(body)
             .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
             .collect()
@@ -63,10 +89,7 @@ fn assembled(origin: &[u8], path: &[u8], query: Option<&[u8]>) -> Vec<u8> {
 
 #[test]
 fn twilios_published_vector_assembles_the_published_signed_string() {
-    assert_eq!(
-        messages::twilio(&url(), Some(BODY)),
-        Ok(PUBLISHED_SIGNED.to_vec())
-    );
+    assert_eq!(twilio(&url(), Some(BODY)), Ok(PUBLISHED_SIGNED.to_vec()));
 }
 
 /// The URL the HMAC covers is the configured origin, the received path, and `?query` when the request
@@ -86,7 +109,7 @@ fn twilio_url_parts_sign_the_assembled_url() {
             query,
         };
         assert_eq!(
-            messages::twilio(&url, None),
+            twilio(&url, None),
             Ok(assembled(ORIGIN, path, query)),
             "{path:?} {query:?}"
         );
@@ -116,7 +139,7 @@ fn the_borrowed_form_path_signs_exactly_as_the_owned_parameters() {
         let params = form_params(body).expect("a form body");
         let want = twilio_signed_string(&assembled(ORIGIN, PATH, Some(QUERY)), &params);
         assert_eq!(
-            messages::twilio(&url(), Some(body)),
+            twilio(&url(), Some(body)),
             Ok(want),
             "{}",
             String::from_utf8_lossy(body)
@@ -134,11 +157,11 @@ fn a_repeated_pair_is_signed_once_and_a_names_values_sorted() {
         query: None,
     };
     assert_eq!(
-        messages::twilio(&origin, Some(b"Digits=1&To=%2B1&Digits=1")),
-        messages::twilio(&origin, Some(b"Digits=1&To=%2B1")),
+        twilio(&origin, Some(b"Digits=1&To=%2B1&Digits=1")),
+        twilio(&origin, Some(b"Digits=1&To=%2B1")),
     );
     assert_eq!(
-        messages::twilio(&origin, Some(b"A=z&A=b&A=b")),
+        twilio(&origin, Some(b"A=z&A=b&A=b")),
         Ok(b"uAbAz".to_vec()),
         "distinct values, sorted"
     );
@@ -152,15 +175,11 @@ fn a_form_body_decodes_plus_and_percent_escapes() {
         query: None,
     };
     assert_eq!(
-        messages::twilio(&origin, Some(b"a=x+y&b=%41%2b&c&=v")),
+        twilio(&origin, Some(b"a=x+y&b=%41%2b&c&=v")),
         Ok(b"vax ybA+c".to_vec()),
         "the sorted (name, value) pairs ('', v) (a, x y) (b, A+) (c, '')"
     );
-    assert_eq!(
-        messages::twilio(&origin, Some(b"")),
-        Ok(Vec::new()),
-        "an empty form"
-    );
+    assert_eq!(twilio(&origin, Some(b"")), Ok(Vec::new()), "an empty form");
     assert_eq!(form_params(b"a=%4"), None, "a truncated escape");
     assert_eq!(form_params(b"a=%zz"), None, "a non-hex escape");
 }
@@ -185,8 +204,8 @@ fn a_form_body_that_is_not_text_is_refused() {
         b"a=%ED%A0%80",
     ] {
         assert_eq!(
-            messages::twilio(&url(), Some(bad)),
-            Err(FormRefusal::Malformed),
+            twilio(&url(), Some(bad)),
+            Err("bad-form-body"),
             "{}",
             String::from_utf8_lossy(bad)
         );
@@ -197,7 +216,7 @@ fn a_form_body_that_is_not_text_is_refused() {
         query: None,
     };
     assert_eq!(
-        messages::twilio(&origin, Some(b"k=%C3%A9%EF%BF%BD")),
+        twilio(&origin, Some(b"k=%C3%A9%EF%BF%BD")),
         Ok("k\u{e9}\u{fffd}".as_bytes().to_vec())
     );
 }
@@ -216,7 +235,7 @@ fn a_twilio_form_body_over_the_pair_cap_is_refused_and_one_at_it_is_built() {
     let params = form_params(at_cap.as_bytes()).expect("a form body");
     assert_eq!(params.len(), MAX_FORM_PAIRS);
     assert_eq!(
-        messages::twilio(&url(), Some(at_cap.as_bytes())),
+        twilio(&url(), Some(at_cap.as_bytes())),
         Ok(twilio_signed_string(
             &assembled(ORIGIN, PATH, Some(QUERY)),
             &params
@@ -224,12 +243,12 @@ fn a_twilio_form_body_over_the_pair_cap_is_refused_and_one_at_it_is_built() {
     );
     let over = body(MAX_FORM_PAIRS + 1);
     assert_eq!(
-        messages::twilio(&url(), Some(over.as_bytes())),
-        Err(FormRefusal::TooManyPairs)
+        twilio(&url(), Some(over.as_bytes())),
+        Err("too-many-form-pairs")
     );
     assert_eq!(
-        messages::twilio(&url(), Some("a&".repeat(1 << 16).as_bytes())),
-        Err(FormRefusal::TooManyPairs)
+        twilio(&url(), Some("a&".repeat(1 << 16).as_bytes())),
+        Err("too-many-form-pairs")
     );
 }
 
@@ -249,7 +268,7 @@ fn a_json_body_is_bound_by_the_body_sha256_its_url_carries() {
 }
 
 /// A presented tag decoded onto the stack is exactly what the owned decode gave whenever the decoded
-/// value fits ([`TAG_MAX`] bytes, more than either tag), and is refused otherwise: a longer value can
+/// value fits ([`TAG_CAP`] bytes, more than either tag), and is refused otherwise: a longer value can
 /// never equal a 20- or 32-byte tag, and a value that is not base64 never could.
 #[test]
 fn a_stack_decoded_tag_is_the_owned_decode_of_every_value_that_can_be_a_tag() {
@@ -276,9 +295,9 @@ fn a_stack_decoded_tag_is_the_owned_decode_of_every_value_that_can_be_a_tag() {
     ]);
     for input in inputs {
         let owned = STANDARD.decode(&input).ok();
-        let stacked = messages::tag(&input);
+        let stacked = tag(&input);
         match owned {
-            Some(v) if v.len() <= TAG_MAX => assert_eq!(stacked, Some(v), "{input:?}"),
+            Some(v) if v.len() <= TAG_CAP => assert_eq!(stacked, Some(v), "{input:?}"),
             _ => assert_eq!(stacked, None, "{input:?}"),
         }
     }
@@ -289,16 +308,18 @@ fn a_stack_decoded_tag_is_the_owned_decode_of_every_value_that_can_be_a_tag() {
 #[test]
 fn the_standard_webhooks_message_and_timestamp() {
     assert_eq!(
-        messages::standard(
+        standard_message(
             b"msg_p5jXN8AQM9LWM0D4loKWxJek",
             b"1614265330",
             br#"{"test": 2432232314}"#
         ),
         br#"msg_p5jXN8AQM9LWM0D4loKWxJek.1614265330.{"test": 2432232314}"#.to_vec()
     );
-    assert_eq!(messages::timestamp(b"1614265330"), Ok(1_614_265_330));
-    assert_eq!(messages::timestamp(b" \t1614265330\t "), Ok(1_614_265_330));
-    assert_eq!(messages::timestamp(b"0"), Ok(0));
+    assert_eq!(timestamp(b"1614265330"), Some(1_614_265_330));
+    assert_eq!(timestamp(b" \t1614265330\t "), Some(1_614_265_330));
+    assert_eq!(timestamp(b"0"), Some(0));
+    assert_eq!(timestamp(b"0001614265330"), Some(1_614_265_330));
+    assert_eq!(timestamp(b"18446744073709551615"), Some(u64::MAX));
     for bad in [
         &b""[..],
         b" ",
@@ -311,10 +332,49 @@ fn the_standard_webhooks_message_and_timestamp() {
         b"18446744073709551616",
         b"\xff",
     ] {
-        assert_eq!(
-            messages::timestamp(bad),
-            Err(StandardWebhooksRefusal::BadTimestamp),
-            "{bad:?}"
-        );
+        assert_eq!(timestamp(bad), None, "{bad:?}");
+    }
+}
+
+/// One message buffer serves both accepted spellings of the origin: each is written so that it
+/// ends where the path starts, whichever of the two is the longer, in either order of use.
+#[test]
+fn one_message_buffer_signs_under_either_spelling_of_the_origin() {
+    let params = form_params(BODY).expect("a form body");
+    for (origin, alternate) in [
+        (&b"https://h"[..], &b"https://h:443"[..]),
+        (b"https://h:443", b"https://h"),
+    ] {
+        let url = Url {
+            origin,
+            path: PATH,
+            query: Some(QUERY),
+        };
+        let room = origin.len().max(alternate.len());
+        let mut message = twilio_message(room, &url, Some(BODY)).expect("a form body");
+        for spelling in [origin, alternate, origin] {
+            assert_eq!(
+                under(&mut message, room, spelling),
+                twilio_signed_string(&assembled(spelling, PATH, Some(QUERY)), &params),
+                "{}",
+                String::from_utf8_lossy(spelling)
+            );
+        }
+    }
+}
+
+/// A form name or value is decoded in one strict pass: `+` is a space, `%XX` its byte in either hex
+/// case, and nothing is appended for an empty piece.
+#[test]
+fn a_form_piece_is_decoded_in_one_strict_pass() {
+    let decode = |piece: &[u8]| {
+        let mut out = b"kept".to_vec();
+        form_decode(piece, &mut out).then(|| out.split_off(4))
+    };
+    assert_eq!(decode(b""), Some(Vec::new()));
+    assert_eq!(decode(b"a+b%2B%2b%41"), Some(b"a b++A".to_vec()));
+    assert_eq!(decode(b"%c3%A9"), Some("\u{e9}".as_bytes().to_vec()));
+    for bad in [&b"%"[..], b"%4", b"%4g", b"%g4", b"x%", b"%c3", b"%ff"] {
+        assert_eq!(decode(bad), None, "{bad:?}");
     }
 }

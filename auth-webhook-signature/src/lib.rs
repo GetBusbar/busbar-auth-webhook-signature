@@ -23,9 +23,11 @@
 //! ## The signing secret is a reference
 //!
 //! The signing secret is the settings' `signing_secret`: a secret reference core bound to
-//! `{"$secret": n}`, resolved by `need::secret` in `open`. A literal secret is refused `R_CONFIG`: the
-//! plugin did not exist in 1.5.5, so it has no older settings shape to convert (ARC-5, PRD-8). A
-//! reload is a new `open`: a rotated secret is a new instance, the old one serving until the swap.
+//! `{"$secret": n}`, resolved by `need::secret` in `open`. Older settings that hold the secret itself
+//! there (a literal string, which core leaves in place only on an unstamped boot) are migrated, never
+//! refused: `open` uses the literal and answers the settings with `CORE_CFG(LIFT)`, so core moves it to
+//! a secret file and writes the reference in its place (IF §47). A reload is a new `open`: a rotated
+//! secret is a new instance holding the new key alone, so the old secret stops verifying at the swap.
 //!
 //! The MACs and digests are the host's (`HostExt`); the crate holds no `unsafe`.
 
@@ -53,15 +55,19 @@ pub(crate) mod signature;
 mod config;
 mod settings_json;
 
+use std::fmt::Write as _;
+use std::sync::{Mutex, PoisonError};
+
 use busbar_plugin_abi::auth::{self, AuthReq};
 use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::{level, Host, HostExt};
+use busbar_plugin_abi::host::{level, Hash, Host, HostExt};
 use busbar_plugin_abi::need::{need, ChainBytes, SecretHandle};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{tag, Out, Writer};
+use busbar_plugin_abi::records::{core_cfg, settled, tag, Full, Out, Writer};
 use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::types::Pair;
 use busbar_plugin_abi::Auth;
+
+use signature::{Refused, HEX};
 
 #[cfg(test)]
 #[path = "settings_schema_tests.rs"]
@@ -76,13 +82,13 @@ mod settings_tests;
 mod replay_key_tests;
 
 /// The header a `twilio` signature is presented in (matched ASCII case-insensitively).
-pub(crate) const TWILIO_SIGNATURE_HEADER: &str = "x-twilio-signature";
+const TWILIO_SIGNATURE_HEADER: &str = "x-twilio-signature";
 /// The Standard Webhooks message id header.
-pub(crate) const WEBHOOK_ID_HEADER: &str = "webhook-id";
+const WEBHOOK_ID_HEADER: &str = "webhook-id";
 /// The Standard Webhooks timestamp header (seconds since the epoch).
-pub(crate) const WEBHOOK_TIMESTAMP_HEADER: &str = "webhook-timestamp";
+const WEBHOOK_TIMESTAMP_HEADER: &str = "webhook-timestamp";
 /// The Standard Webhooks signature-list header.
-pub(crate) const WEBHOOK_SIGNATURE_HEADER: &str = "webhook-signature";
+const WEBHOOK_SIGNATURE_HEADER: &str = "webhook-signature";
 
 /// The Standard Webhooks default tolerance, either direction: five minutes.
 pub(crate) const DEFAULT_TOLERANCE_SECS: u64 = 300;
@@ -91,10 +97,12 @@ pub(crate) const DEFAULT_TOLERANCE_SECS: u64 = 300;
 pub(crate) const MAX_REPLAY_KEY: usize = 256;
 
 /// The settings position that holds the signing secret (`D_SECRET_PATH`, JSON Pointer).
-pub(crate) const SECRET_PATH: &str = "/signing_secret";
+const SECRET_PATH: &str = "/signing_secret";
+/// [`SECRET_PATH`] as the JSON string `CORE_CFG(LIFT)` names it with.
+const LIFT_POINTER: &[u8] = b"\"/signing_secret\"";
 
-/// JSON Schema for the settings document, embedded in the describe answer. It covers the one shape
-/// `check` accepts, with the signing secret a bound reference (`{"$secret": n}`).
+/// JSON Schema for the settings document, embedded in the describe answer. It covers the current
+/// shape, with the signing secret a bound reference (`{"$secret": n}`).
 const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
 
 /// Which sender's algorithm a configured instance checks.
@@ -124,25 +132,23 @@ impl Variant {
         }
     }
 
-    /// The lines a verified request of this variant has stripped beyond those the image declares
-    /// `D_CRED_HEADER`: a const list, no per-request allocation.
-    fn extra_strips(self) -> &'static [&'static str] {
-        match self {
-            Variant::Twilio => &[],
-            Variant::StandardWebhooks => &[WEBHOOK_ID_HEADER, WEBHOOK_TIMESTAMP_HEADER],
-        }
+    /// The subject of an instance whose settings state none.
+    fn default_subject(self) -> String {
+        format!("webhook-signature:{}", self.name())
     }
 }
 
-/// A reference core bound at the secret position: `{"$secret": n}` (IF §12.7). The handle is read as
-/// any `u64`; one outside 1..=65535 is refused by [`Settings::parse`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Bound {
-    handle: u64,
+/// What stands at the settings' secret position.
+pub(crate) enum Secret {
+    /// The reference core bound there: the handle of `{"$secret": n}` (IF §12.7). It is read as any
+    /// `u64`; one outside 1..=65535 is refused by [`Settings::parse`].
+    Bound(u64),
+    /// A 1.x literal. As the reader leaves it, the secret as written; as [`Settings::parse`]
+    /// returns it, the signing key made from it.
+    Literal(SecureVec),
 }
 
 /// The settings document, one JSON object.
-#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
     /// The sender's algorithm.
     pub variant: Variant,
@@ -161,11 +167,11 @@ pub(crate) struct Settings {
     pub subject: Option<String>,
     /// The shared signing secret (for `twilio`, the account's auth token; for `standard-webhooks`, the
     /// `whsec_` secret).
-    pub signing_secret: Bound,
+    pub signing_secret: Secret,
 }
 
 impl std::fmt::Debug for Settings {
-    /// Which members are set, never their text: the origin, subject and handle stay out of every
+    /// Which members are set, never their text: the origin, subject and secret stay out of every
     /// formatted line.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Settings")
@@ -177,26 +183,16 @@ impl std::fmt::Debug for Settings {
     }
 }
 
-/// The settings that stay with an instance: everything but the signing secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Config {
-    pub variant: Variant,
-    pub origin: Option<String>,
-    pub tolerance_secs: Option<u64>,
-    /// The identity's subject ([`Settings::subject`]), resolved once.
-    pub subject: String,
-}
-
 impl Settings {
-    /// Parse and check a settings document.
+    /// Parse and check a settings document, the current shape or the older one (a literal secret).
     pub fn parse(settings: &[u8]) -> Result<Self, &'static str> {
-        let s = settings_json::read(settings)?;
+        let mut s = settings_json::read(settings)?;
         match s.variant {
             Variant::Twilio => {
                 let Some(origin) = &s.origin else {
                     return Err("settings.origin: required for `twilio`");
                 };
-                if !origin_is_scheme_and_authority(origin) {
+                if config::parts(origin).is_none() {
                     return Err(
                         "settings.origin: must be scheme://authority, with no path, query or fragment",
                     );
@@ -214,73 +210,23 @@ impl Settings {
         if s.subject.as_deref() == Some("") {
             return Err("settings.subject: must not be empty");
         }
-        if !(1..=65_535).contains(&s.signing_secret.handle) {
-            return Err("settings.signing_secret: not a secret reference");
-        }
-        Ok(s)
-    }
-
-    /// The instance's settings and its signing secret, apart.
-    fn split(self) -> (Config, Bound) {
-        let subject = self
-            .subject
-            .unwrap_or_else(|| format!("webhook-signature:{}", self.variant.name()));
-        (
-            Config {
-                variant: self.variant,
-                origin: self.origin,
-                tolerance_secs: self.tolerance_secs,
-                subject,
-            },
-            self.signing_secret,
-        )
-    }
-}
-
-/// `scheme://authority`, nothing after the authority.
-fn origin_is_scheme_and_authority(origin: &str) -> bool {
-    let Some((scheme, authority)) = origin.split_once("://") else {
-        return false;
-    };
-    !scheme.is_empty()
-        && scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        && !authority.is_empty()
-        && !authority.contains(['/', '?', '#'])
-        && !authority
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-        && authority_has_valid_port(authority)
-}
-
-/// Check an explicit port without normalizing the authority used in the signature.
-fn authority_has_valid_port(authority: &str) -> bool {
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let valid_port = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
-    if let Some(bracketed) = host_port.strip_prefix('[') {
-        let Some((host, suffix)) = bracketed.split_once(']') else {
-            return false;
+        s.signing_secret = match s.signing_secret {
+            Secret::Bound(handle) if (1..=65_535).contains(&handle) => Secret::Bound(handle),
+            Secret::Bound(_) => return Err("settings.signing_secret: not a secret reference"),
+            Secret::Literal(literal) => Secret::Literal(signing_key(s.variant, &literal)?),
         };
-        !host.is_empty() && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port))
-    } else {
-        match host_port.split_once(':') {
-            Some((host, port)) => !host.is_empty() && valid_port(port),
-            None => !host_port.is_empty(),
-        }
+        Ok(s)
     }
 }
 
 /// The refusal of settings or a signing secret that is not this plugin's, as `R_CONFIG` text naming
 /// the field. It never echoes a value.
-pub(crate) fn config_refusal(text: &'static str) -> Fail {
+fn config_refusal(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_CONFIG, text)
 }
 
-/// The signing key an instance judges with, from the secret as resolved: the trimmed token for
-/// `twilio`, the decoded base64 key for `standard-webhooks`.
+/// The signing key an instance judges with, from the secret as resolved or as an older bag wrote
+/// it: the trimmed token for `twilio`, the decoded base64 key for `standard-webhooks`.
 ///
 /// # Errors
 /// The secret is empty, not UTF-8, or (for `standard-webhooks`) not base64.
@@ -300,108 +246,132 @@ pub(crate) fn signing_key(variant: Variant, secret: &[u8]) -> Result<SecureVec, 
     }
 }
 
-/// One request, as much of it as a signature reads.
-#[derive(Clone, Copy)]
-pub(crate) struct Request<'a> {
-    /// The method.
-    pub method: &'a [u8],
-    /// The path, raw as received.
-    pub path: &'a [u8],
-    /// The query without `?`, raw as received; `None` = none.
-    pub query: Option<&'a [u8]>,
-    /// The body (the host lends it: the image declares `FB_NEEDS_BODY`).
-    pub body: &'a [u8],
-    /// Wall-clock seconds, read once by the host for this call.
-    pub now: u64,
-    /// The header lines.
-    pub headers: &'a [Pair<'a>],
+/// A replay claim key, built in place: never longer than [`MAX_REPLAY_KEY`], so never on the heap.
+pub(crate) struct ReplayKey {
+    bytes: [u8; MAX_REPLAY_KEY],
+    len: usize,
 }
 
-impl<'a> Request<'a> {
-    /// The first line named `name` (ASCII case-insensitive), as presented; `None` = absent.
-    fn get(&self, name: &str) -> Option<&'a [u8]> {
-        self.headers
+impl ReplayKey {
+    /// `<form>/<ts>/`, the head every key form starts with. The longest is 46 bytes: it always fits.
+    fn head(form: &str, ts: u64) -> Self {
+        let mut key = ReplayKey {
+            bytes: [0; MAX_REPLAY_KEY],
+            len: 0,
+        };
+        let _ = write!(key, "{form}/{ts}/");
+        key
+    }
+
+    /// Append `bytes`; `None` = they do not fit.
+    fn push(&mut self, bytes: &[u8]) -> Option<()> {
+        let end = self.len.checked_add(bytes.len())?;
+        self.bytes.get_mut(self.len..end)?.copy_from_slice(bytes);
+        self.len = end;
+        Some(())
+    }
+
+    /// Append `bytes` as lower-case hex; `None` = it does not fit.
+    fn push_hex(&mut self, bytes: &[u8]) -> Option<()> {
+        bytes
             .iter()
-            .find(|line| line.name.get().eq_ignore_ascii_case(name))
-            .map(|line| line.value.get())
+            .try_for_each(|b| self.push(&[HEX[usize::from(b >> 4)], HEX[usize::from(b & 0xf)]]))
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
     }
 }
 
-/// A replay claim a verified Standard Webhooks attempt asks the kernel for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Replay {
-    /// The claim key (at most [`MAX_REPLAY_KEY`] bytes).
-    pub key: String,
-    /// How long, in seconds, a replay of this attempt must be refused.
-    pub ttl_secs: u64,
+impl std::fmt::Write for ReplayKey {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push(s.as_bytes()).ok_or(std::fmt::Error)
+    }
 }
 
-/// What judging one request came to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Judged {
-    /// No signature of this instance's variant is presented: not this plugin's.
-    NotMine,
-    /// The sender is identified; a Standard Webhooks attempt carries its replay claim.
-    Identity(Option<Replay>),
-    /// A signature was presented and is refused, with its short, secret-free reason word.
-    Reject(&'static str),
+/// The replay key of a verified Standard Webhooks attempt: `standard-webhooks/<ts>/<id>` for a UTF-8
+/// id, else `standard-webhooks-raw/<ts>/<lower-case hex of the id>`. `None` = the id makes it longer
+/// than [`MAX_REPLAY_KEY`]: the attempt is keyed by [`digest_replay_key`].
+pub(crate) fn replay_key(ts: u64, id: &[u8]) -> Option<ReplayKey> {
+    if std::str::from_utf8(id).is_ok() {
+        let mut key = ReplayKey::head("standard-webhooks", ts);
+        key.push(id).map(|()| key)
+    } else {
+        let mut key = ReplayKey::head("standard-webhooks-raw", ts);
+        key.push_hex(id).map(|()| key)
+    }
+}
+
+/// The replay key of an attempt whose id does not fit [`replay_key`]:
+/// `standard-webhooks-sha256/<ts>/<lower-case hex of the id's SHA-256>` (110 bytes at most).
+pub(crate) fn digest_replay_key(ts: u64, digest: &[u8]) -> ReplayKey {
+    let mut key = ReplayKey::head("standard-webhooks-sha256", ts);
+    let _ = key.push_hex(digest);
+    key
+}
+
+/// A replay claim a verified Standard Webhooks attempt asks the kernel for.
+struct Replay {
+    key: ReplayKey,
+    /// How long, in seconds, a replay of this attempt must be refused.
+    ttl_s: u64,
 }
 
 /// The plugin: one configured instance, its settings and its signing key.
 ///
-/// Immutable: a reload is a new `open`, the old instance serving until the swap. `Debug` is written
-/// by hand and never prints the key.
+/// Immutable: a reload is a new `open`, the old instance serving until the swap.
 pub(crate) struct WebhookSignature {
-    config: Config,
-    /// The signing key (the trimmed token, or the decoded Standard Webhooks key), wiped on drop.
-    key: SecureVec,
+    variant: Variant,
+    /// `twilio`: the configured origin. Empty for `standard-webhooks`.
+    origin: String,
     /// `twilio` only: the configured origin with its scheme's default port added (if absent) or
     /// removed (if present), the other URL form Twilio's reference validators accept.
     alt_origin: Option<String>,
-}
-
-impl std::fmt::Debug for WebhookSignature {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WebhookSignature")
-            .field("config", &self.config)
-            .finish_non_exhaustive()
-    }
+    /// `standard-webhooks`: the tolerance, the default when the settings state none.
+    tolerance_secs: u64,
+    /// The identity's subject, the default when the settings state none.
+    subject: String,
+    /// The signing key (the trimmed token, or the decoded Standard Webhooks key), wiped on drop.
+    key: SecureVec,
+    /// The settings `open` was given, when they held a literal secret: answered once by `settled`
+    /// (which takes them, so they are wiped as soon as core has them), never read otherwise.
+    older: Mutex<Option<SecureVec>>,
 }
 
 impl WebhookSignature {
-    fn new(config: Config, key: SecureVec) -> Self {
-        let alt_origin = config
-            .origin
-            .as_deref()
-            .and_then(config::origin_with_default_port_toggled);
-        WebhookSignature {
-            config,
-            key,
-            alt_origin,
-        }
-    }
-
-    /// Judge one request. `Err` is the host's crypto failing, never a verdict.
-    pub(crate) fn judge(&self, h: &Host, r: &Request<'_>) -> Result<Judged, Fail> {
-        match self.config.variant {
+    /// Judge one request: `Ok` identifies the sender, a Standard Webhooks attempt with its replay
+    /// claim.
+    fn judge(&self, h: &Host, req: &AuthReq<'_>) -> Result<Option<Replay>, Refused> {
+        // The first line named `name` (ASCII case-insensitive), as presented.
+        let line = |name: &str| {
+            req.headers
+                .get()
+                .iter()
+                .find(|line| line.name.get().eq_ignore_ascii_case(name))
+                .map(|line| line.value.get())
+        };
+        match self.variant {
             Variant::Twilio => {
-                let Some(presented) = r.get(TWILIO_SIGNATURE_HEADER) else {
-                    return Ok(Judged::NotMine);
-                };
-                self.twilio_judged(h, r, presented)
+                let presented = line(TWILIO_SIGNATURE_HEADER).ok_or(Refused::NotMine)?;
+                self.twilio(h, req, presented).map(|()| None)
             }
-            Variant::StandardWebhooks => {
-                let (id, ts, sig) = (
-                    r.get(WEBHOOK_ID_HEADER),
-                    r.get(WEBHOOK_TIMESTAMP_HEADER),
-                    r.get(WEBHOOK_SIGNATURE_HEADER),
-                );
-                match (id, ts, sig) {
-                    (None, None, None) => Ok(Judged::NotMine),
-                    (Some(id), Some(ts), Some(sig)) => self.standard_webhooks(h, r, id, ts, sig),
-                    _ => Ok(Judged::Reject("partial-headers")),
+            Variant::StandardWebhooks => match (
+                line(WEBHOOK_ID_HEADER),
+                line(WEBHOOK_TIMESTAMP_HEADER),
+                line(WEBHOOK_SIGNATURE_HEADER),
+            ) {
+                (None, None, None) => Err(Refused::NotMine),
+                (Some(id), Some(timestamp), Some(signatures)) => {
+                    let message = signature::Message {
+                        id,
+                        timestamp,
+                        body: req.body.get(),
+                        signatures,
+                    };
+                    self.standard_webhooks(h, &message, req.now_s).map(Some)
                 }
-            }
+                _ => Err(Refused::Reject("partial-headers")),
+            },
         }
     }
 
@@ -416,169 +386,126 @@ impl WebhookSignature {
     fn standard_webhooks(
         &self,
         h: &Host,
-        r: &Request<'_>,
-        id: &[u8],
-        ts: &[u8],
-        sig: &[u8],
-    ) -> Result<Judged, Fail> {
-        let tolerance = self.config.tolerance_secs.unwrap_or(DEFAULT_TOLERANCE_SECS);
-        let message = signature::Message {
-            id,
-            timestamp: ts,
-            body: r.body,
-            signatures: sig,
-        };
-        let ts = match signature::standard_webhooks_verify(h, &self.key, &message, r.now, tolerance)
-        {
-            Ok(ts) => ts,
-            Err(signature::StandardWebhooksRefusal::BadTimestamp) => {
-                return Ok(Judged::Reject("bad-timestamp"));
-            }
-            Err(signature::StandardWebhooksRefusal::Stale) => return Ok(Judged::Reject("stale")),
-            Err(signature::StandardWebhooksRefusal::BadSignature) => {
-                return Ok(Judged::Reject("bad-signature"));
-            }
-            Err(signature::StandardWebhooksRefusal::Crypto(e)) => return Err(e.into()),
-        };
-        let ttl_secs = ts
+        message: &signature::Message<'_>,
+        now: u64,
+    ) -> Result<Replay, Refused> {
+        let tolerance = self.tolerance_secs;
+        let ts = signature::standard_webhooks_verify(h, &self.key, message, now, tolerance)?;
+        let ttl_s = ts
             .saturating_add(tolerance)
-            .saturating_sub(r.now)
+            .saturating_sub(now)
             .saturating_add(1)
             .clamp(1, 86_400);
-        let mut key = replay_key(ts, id);
-        if key.len() > MAX_REPLAY_KEY {
-            let digest = h.digest(busbar_plugin_abi::host::Hash::Sha256, id)?;
-            key = digest_replay_key(ts, digest.as_slice());
-        }
-        Ok(Judged::Identity(Some(Replay { key, ttl_secs })))
+        let key = match replay_key(ts, message.id) {
+            Some(key) => key,
+            None => digest_replay_key(ts, h.digest(Hash::Sha256, message.id)?.as_slice()),
+        };
+        Ok(Replay { key, ttl_s })
     }
 
     /// Twilio: a GET or HEAD signs the URL; a POST whose URL carries `bodySHA256` signs the URL and binds
     /// the body by that digest; any other POST signs the URL plus its form parameters, at most
     /// [`signature::MAX_FORM_PAIRS`] of them.
-    fn twilio_judged(&self, h: &Host, r: &Request<'_>, presented: &[u8]) -> Result<Judged, Fail> {
-        const MISMATCH: &str = "twilio-mismatch";
-        let origin = self.config.origin.as_deref().unwrap_or_default();
+    fn twilio(&self, h: &Host, req: &AuthReq<'_>, presented: &[u8]) -> Result<(), Refused> {
+        let (method, body) = (req.method.get(), req.body.get());
+        let query = req.query.get().as_bytes();
         let url = signature::Url {
-            origin: origin.as_bytes(),
-            path: r.path,
-            query: r.query,
+            origin: self.origin.as_bytes(),
+            path: req.path.get().as_bytes(),
+            query: (!query.is_empty()).then_some(query),
+        };
+        let form = if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
+            if !body.is_empty() {
+                return Err(Refused::Reject("get-with-body"));
+            }
+            None
+        } else if let Some(digest) = signature::query_param(query, b"bodySHA256") {
+            if !signature::body_sha256_matches(h, body, digest)? {
+                return Err(Refused::Reject("body-digest-mismatch"));
+            }
+            None
+        } else {
+            Some(body)
         };
         let alt_origin = self.alt_origin.as_deref().map(str::as_bytes);
-        let verified = |form: Option<&[u8]>| -> Result<Judged, Fail> {
-            Ok(
-                match signature::twilio_verify(h, &self.key, &url, alt_origin, form, presented)? {
-                    signature::Judged::Match => Judged::Identity(None),
-                    signature::Judged::NoMatch => Judged::Reject(MISMATCH),
-                    signature::Judged::Form(signature::FormRefusal::Malformed) => {
-                        Judged::Reject("bad-form-body")
-                    }
-                    signature::Judged::Form(signature::FormRefusal::TooManyPairs) => {
-                        Judged::Reject("too-many-form-pairs")
-                    }
-                },
-            )
-        };
-        if r.method.eq_ignore_ascii_case(b"GET") || r.method.eq_ignore_ascii_case(b"HEAD") {
-            if !r.body.is_empty() {
-                return Ok(Judged::Reject("get-with-body"));
-            }
-            return verified(None);
-        }
-        match r
-            .query
-            .and_then(|q| signature::query_param(q, b"bodySHA256"))
-        {
-            Some(digest) => {
-                if signature::body_sha256_matches(h, r.body, digest)? {
-                    verified(None)
-                } else {
-                    Ok(Judged::Reject("body-digest-mismatch"))
-                }
-            }
-            None => verified(Some(r.body)),
-        }
+        signature::twilio_verify(h, &self.key, &url, alt_origin, form, presented)
     }
 
     /// Refusal context uses only the public configured identity, escaped as text, and the static
-    /// variant. Neither the presented signature nor the signing key is logged.
+    /// variant. Neither the presented signature nor the signing key is logged. Nothing is formatted
+    /// when the host does not log at info.
     fn log_reject(&self, h: &Host, reason: &str) {
-        h.log(
-            level::INFO,
-            &format!(
-                "webhook-signature: request rejected variant={} subject={:?} reason={reason}",
-                self.config.variant.name(),
-                self.config.subject
-            ),
-        );
-    }
-}
-
-/// The replay key of a verified Standard Webhooks attempt: `standard-webhooks/<ts>/<id>` for a UTF-8
-/// id, else `standard-webhooks-raw/<ts>/<lower-case hex of the id>`, built in one allocation of
-/// exactly its length.
-pub(crate) fn replay_key(ts: u64, id: &[u8]) -> String {
-    use std::fmt::Write as _;
-    const UTF8: &str = "standard-webhooks/";
-    const RAW: &str = "standard-webhooks-raw/";
-    let digits = ts.checked_ilog10().map_or(1, |d| d as usize + 1);
-    match std::str::from_utf8(id) {
-        Ok(id) => {
-            let mut key = String::with_capacity(UTF8.len() + digits + 1 + id.len());
-            key.push_str(UTF8);
-            let _ = write!(key, "{ts}");
-            key.push('/');
-            key.push_str(id);
-            key
+        if h.log_enabled(level::INFO) {
+            h.log(
+                level::INFO,
+                &format!(
+                    "webhook-signature: request rejected variant={} subject={:?} reason={reason}",
+                    self.variant.name(),
+                    self.subject
+                ),
+            );
         }
-        Err(_) => {
-            let mut key = String::with_capacity(RAW.len() + digits + 1 + 2 * id.len());
-            key.push_str(RAW);
-            let _ = write!(key, "{ts}");
-            key.push('/');
-            push_hex(&mut key, id);
-            key
-        }
-    }
-}
-
-/// The replay key of an attempt whose id would make [`replay_key`] longer than [`MAX_REPLAY_KEY`]:
-/// `standard-webhooks-sha256/<ts>/<lower-case hex of the id's SHA-256>`.
-pub(crate) fn digest_replay_key(ts: u64, digest: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut key = String::with_capacity(25 + 20 + 1 + 2 * digest.len());
-    key.push_str("standard-webhooks-sha256/");
-    let _ = write!(key, "{ts}");
-    key.push('/');
-    push_hex(&mut key, digest);
-    key
-}
-
-/// Append `bytes` to `key` as lower-case hex.
-fn push_hex(key: &mut String, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for b in bytes {
-        key.push(char::from(HEX[usize::from(b >> 4)]));
-        key.push(char::from(HEX[usize::from(b & 0xf)]));
     }
 }
 
 impl Open for WebhookSignature {
     async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let settings = config.with(|bytes| Settings::parse(bytes).map_err(config_refusal))?;
-        let (config, bound) = settings.split();
-        // Settings::parse admitted only a handle in 1..=65535.
-        let handle = u32::try_from(bound.handle)
-            .map_err(|_| config_refusal("settings.signing_secret: not a secret reference"))?;
-        let secret = need::secret(SecretHandle(handle)).await?;
-        let key = signing_key(config.variant, &secret[..]).map_err(config_refusal)?;
-        Ok(WebhookSignature::new(config, key))
+        let (settings, older) = config.with(|bag| {
+            Settings::parse(bag)
+                .map_err(config_refusal)
+                .map(|settings| {
+                    let older = matches!(settings.signing_secret, Secret::Literal(_))
+                        .then(|| SecureVec::from(bag));
+                    (settings, older)
+                })
+        })?;
+        let key = match settings.signing_secret {
+            Secret::Literal(key) => key,
+            Secret::Bound(handle) => {
+                // Settings::parse admitted only a handle in 1..=65535.
+                let handle = u32::try_from(handle).map_err(|_| {
+                    config_refusal("settings.signing_secret: not a secret reference")
+                })?;
+                let secret = need::secret(SecretHandle(handle)).await?;
+                signing_key(settings.variant, &secret[..]).map_err(config_refusal)?
+            }
+        };
+        let origin = settings.origin.unwrap_or_default();
+        Ok(WebhookSignature {
+            variant: settings.variant,
+            alt_origin: config::parts(&origin).and_then(|origin| origin.default_port_toggled()),
+            origin,
+            tolerance_secs: settings.tolerance_secs.unwrap_or(DEFAULT_TOLERANCE_SECS),
+            subject: settings
+                .subject
+                .unwrap_or_else(|| settings.variant.default_subject()),
+            key,
+            older: Mutex::new(older),
+        })
     }
 
-    /// DRY_RUN: the one settings shape `open` takes. The reference is resolved only by `open`. No
+    /// Older settings (a literal secret) are answered as they were given, with `CORE_CFG(LIFT)` at the
+    /// secret's position: core writes the literal to a secret file and the reference in its place.
+    /// Current settings write nothing.
+    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+        let older = self
+            .older
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match older {
+            Some(bag) => {
+                settled::config(w, &bag[..])?;
+                settled::core_cfg(w, core_cfg::LIFT, "", LIFT_POINTER)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// DRY_RUN: the settings shapes `open` takes. A reference is resolved only by `open`. No
     /// endpoint is opened or fetched.
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        Settings::parse(config).map(|_| ()).map_err(config_refusal)
+        Settings::parse(config).map(drop).map_err(config_refusal)
     }
 
     fn describe(d: &mut Describe<'_>) {
@@ -596,39 +523,28 @@ impl Auth for WebhookSignature {
     /// header is absent. A Standard Webhooks identity carries its replay claim and strips its own two
     /// other lines; core never verdict-caches an `FB_NEEDS_BODY` instance, and the answer says so.
     fn verify(&self, h: &Host, req: &AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
-        let query = req.query.get();
-        let request = Request {
-            method: req.method.get().as_bytes(),
-            path: req.path.get().as_bytes(),
-            query: (!query.is_empty()).then_some(query.as_bytes()),
-            body: req.body.get(),
-            now: req.now_s,
-            headers: req.headers.get(),
-        };
-        match self.judge(h, &request)? {
-            Judged::NotMine => Err(Fail::refused(auth::NOT_MINE)),
-            Judged::Reject(reason) => {
+        let replay = match self.judge(h, req) {
+            Ok(replay) => replay,
+            Err(Refused::NotMine) => return Err(Fail::refused(auth::NOT_MINE)),
+            Err(Refused::Reject(reason)) => {
                 self.log_reject(h, reason);
-                Err(Fail::refused(auth::BAD_CREDENTIAL))
+                return Err(Fail::refused(auth::BAD_CREDENTIAL));
             }
-            Judged::Identity(replay) => {
-                out.put_text(tag::ID_SUBJECT, &self.config.subject)?;
-                for line in self.config.variant.extra_strips() {
-                    out.put_text(auth::tag::STRIP, line)?;
-                }
-                out.put_fact(auth::F_CACHE_S, 0)?;
-                if let Some(replay) = replay {
-                    out.put_pod_tail(
-                        auth::tag::REPLAY,
-                        &auth::ReplayRec {
-                            ttl_s: replay.ttl_secs,
-                        },
-                        replay.key.as_bytes(),
-                    )?;
-                }
-                Ok(())
-            }
+            Err(Refused::Crypto(e)) => return Err(e.into()),
+        };
+        out.put_text(tag::ID_SUBJECT, &self.subject)?;
+        if replay.is_some() {
+            out.put_text(auth::tag::STRIP, WEBHOOK_ID_HEADER)?;
+            out.put_text(auth::tag::STRIP, WEBHOOK_TIMESTAMP_HEADER)?;
         }
+        out.put_fact(auth::F_CACHE_S, 0)?;
+        if let Some(replay) = replay {
+            let claim = auth::ReplayRec {
+                ttl_s: replay.ttl_s,
+            };
+            out.put_pod_tail(auth::tag::REPLAY, &claim, replay.key.as_bytes())?;
+        }
+        Ok(())
     }
 }
 

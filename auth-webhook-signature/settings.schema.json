@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Webhook signature settings",
-  "description": "Settings parsed as Settings. signing_secret is the shared signing secret: a secret reference core bound to {\"$secret\": n} (resolved by open); a literal secret is not accepted.",
+  "description": "Settings parsed as Settings. signing_secret is the shared signing secret: a secret reference core bound to {\"$secret\": n} (resolved by open). Older settings that hold the secret itself are not this shape; open migrates them to it.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -17,7 +17,7 @@
       ]
     },
     "signing_secret": {
-      "description": "The shared signing secret (twilio: the account auth token; standard-webhooks: the whsec_ secret), as a bound reference. A literal secret is not accepted.",
+      "description": "The shared signing secret (twilio: the account auth token; standard-webhooks: the whsec_ secret), as a bound reference. A literal secret in older settings is moved to a secret file by the open that finds it.",
       "type": "object",
       "required": [
         "$secret"

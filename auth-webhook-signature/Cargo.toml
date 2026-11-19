@@ -16,22 +16,23 @@ description = "The webhook-signature auth mechanism: an inbound request authenti
 crate-type = ["rlib"]
 
 # DEPENDENCY POLICY. A plugin's runtime busbar dependency is busbar-plugin-abi alone (IF 15 rule 1a),
-# plus the third-party crates it needs to do its job: JSON settings, base64 for the signature tags and
-# the Standard Webhooks key, the form decoder. The MACs and digests are the host's (`HostExt`), so no
-# crypto crate. Every version is the workspace table's (busbar's at the pin).
+# plus the third-party crates it needs to do its job: JSON settings, and base64 for the signature tags
+# and the Standard Webhooks key. The MACs and digests are the host's (`HostExt`), so no crypto crate;
+# the twilio form body is decoded by the crate's own strict pass. Every version is the workspace
+# table's (busbar's at the pin).
 [dependencies]
 busbar-plugin-abi = { workspace = true }
 base64 = { workspace = true }
 # The settings document is read with sonic-rs (DEP-3), at boot only.
 sonic-rs = { workspace = true }
-# The twilio form body is decoded by `form_urlencoded`; its strict-escape and UTF-8 check decodes
-# with `percent-encoding` (the crate form_urlencoded is built on).
-form_urlencoded = { workspace = true }
-percent-encoding = { workspace = true }
 
 [dev-dependencies]
 # Schema validation in tests, through testing/settings/integer_token.rs only (no test names serde_json).
 jsonschema = { workspace = true }
+# The independent reference the form decoder is checked against: `form_urlencoded`'s parse, behind a
+# strict-escape and UTF-8 check that decodes with `percent-encoding` (the crate it is built on).
+form_urlencoded = { workspace = true }
+percent-encoding = { workspace = true }
 
 [lints]
 workspace = true
