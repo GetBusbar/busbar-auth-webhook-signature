@@ -36,18 +36,24 @@ Variants:
 * `twilio`: HMAC-SHA1 over the URL plus the sorted POST form parameters (a JSON POST binds its body
   through `bodySHA256`), in `X-Twilio-Signature`. A GET or HEAD (a Media Streams upgrade) signs the URL
   alone, so one that carries a body is rejected. A form body may carry at most 1024 non-empty
-  `name=value` pairs, far above what Twilio sends; one with more is rejected before its signature is
-  judged, so an unauthenticated body costs about one copy of itself to judge.
+  `name=value` pairs, far above what Twilio sends; one with more is rejected before anything is
+  allocated for it, and any other body is decoded once, so an unauthenticated body costs about two
+  copies of itself to judge, released when the call returns.
 * `standard-webhooks`: the Standard Webhooks specification, HMAC-SHA256 over `id.timestamp.body`, in
   `webhook-id`, `webhook-timestamp` and `webhook-signature`.
 
 ### Secret
 
 The signing secret (for `twilio` the account auth token, for `standard-webhooks` the base64 `whsec_`
-secret) is the settings' `signing_secret`, a secret reference core resolves for the plugin (`D_SECRET_PATH`), such as `{env: NAME}` or `{file: PATH}`. A literal secret is refused at open: the plugin did not exist in 1.5.5, so there is no older settings shape to convert. Surrounding ASCII
-whitespace is trimmed first (then `whsec_` is stripped); a secret empty after that is refused at open. A reload is a new open: a rotated secret is a new instance, and a refused
-open leaves the instance that was serving in place. It is
-never logged or echoed.
+secret) is the settings' `signing_secret`, a secret reference core resolves for the plugin
+(`D_SECRET_PATH`), such as `{env: NAME}` or `{file: PATH}`. Older settings that hold the secret
+itself there (a literal string) are migrated, not refused: on the boot that finds them the plugin
+opens on the literal and hands the settings back to core, which moves the secret to a secret file
+and writes the reference in its place. Surrounding ASCII whitespace is trimmed first (then `whsec_`
+is stripped); a secret empty after that is refused at open. A reload is a new open: a rotated
+secret is a new instance holding the new key alone, so the old secret stops verifying the moment
+the new instance is swapped in (there is no window in which both verify), and a refused open leaves
+the instance that was serving in place. The secret is never logged or echoed.
 
 ### Verdicts
 
@@ -60,7 +66,7 @@ never logged or echoed.
   lend: reject. The client sees one opaque reject. The reject names a short `reason` word (`stale`,
   `bad-timestamp`, `bad-signature`, `partial-headers`, `twilio-mismatch`,
   `body-digest-mismatch`, `bad-form-body`, `too-many-form-pairs`, `get-with-body`), which the host
-  writes to the operator's logs; the plugin log also records it at info with
+  writes to the operator's logs; when the host logs at info the plugin log also records it with
   `module = "webhook-signature"`, the variant and the escaped configured subject. Neither ever
   carries a signature, secret or body.
 

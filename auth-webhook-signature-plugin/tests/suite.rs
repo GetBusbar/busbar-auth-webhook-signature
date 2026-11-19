@@ -15,7 +15,8 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_auth_webhook_signature::PLUGIN;
 use busbar_plugin_abi::auth::BAD_CREDENTIAL;
-use busbar_plugin_abi::fail::refused::{R_CONFIG, R_REPLAYED};
+use busbar_plugin_abi::fail::refused::R_CONFIG;
+use busbar_plugin_abi::records::core_cfg;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::suites::{self, AuthCase, AuthIn, Expect, MigrateExpect};
 use busbar_plugin_test::FakeNeeds;
@@ -253,7 +254,52 @@ fn twilios_published_vector_verifies_as_a_signed_form_post() {
     suites::auth(&PLUGIN, SETTINGS, needs_with(b"12345"), &cases);
 }
 
-/// A rotated secret is a new `open`: the new token's signature is accepted and the old one's refused.
+/// An origin configured WITH its scheme's default port also verifies a signature over the URL
+/// without it (the shorter of the two spellings), for a GET and for a form POST, and no other port.
+#[test]
+fn a_configured_default_port_may_be_left_out_of_the_signed_url() {
+    const WITH_PORT: &[u8] = br#"{"variant":"twilio","origin":"wss://edge.example.com:443","signing_secret":{"env":"TWILIO_AUTH_TOKEN"}}"#;
+    const PARAMS: [(&str, &str); 2] = [("CallSid", "CA123"), ("To", "+18005551212")];
+    const BODY: &[u8] = b"To=%2B18005551212&CallSid=CA123";
+    let bare = twilio_sign(TOKEN, SIGNED_URL, &[]);
+    let with_port = twilio_sign(
+        TOKEN,
+        "wss://edge.example.com:443/twilio/inbound?tenant=acme",
+        &[],
+    );
+    let other_port = twilio_sign(
+        TOKEN,
+        "wss://edge.example.com:80/twilio/inbound?tenant=acme",
+        &[],
+    );
+    let bare_form = twilio_sign(TOKEN, SIGNED_URL, &PARAMS);
+    let l_bare = [line("x-twilio-signature", &bare)];
+    let l_with_port = [line("x-twilio-signature", &with_port)];
+    let l_other_port = [line("x-twilio-signature", &other_port)];
+    let l_bare_form = [line("x-twilio-signature", &bare_form)];
+    let cases = [
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_bare, b"", 0),
+            expect: Expect::Subject("webhook-signature:twilio"),
+        },
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_with_port, b"", 0),
+            expect: Expect::Subject("webhook-signature:twilio"),
+        },
+        AuthCase {
+            req: request("POST", PATH, QUERY, &l_bare_form, BODY, 0),
+            expect: Expect::Subject("webhook-signature:twilio"),
+        },
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_other_port, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+    ];
+    suites::auth(&PLUGIN, WITH_PORT, needs_with(TOKEN.as_bytes()), &cases);
+}
+
+/// A rotated secret is a new `open` holding the new key alone: the new token's signature is accepted
+/// and the old one's refused at once (no window in which both verify).
 #[test]
 fn a_rotated_secret_accepts_its_signatures_and_refuses_the_old() {
     let old = twilio_sign(TOKEN, SIGNED_URL, &[]);
@@ -334,8 +380,9 @@ fn standard_webhooks_deliveries_are_identified_or_refused() {
     let twilio_only = [line("x-twilio-signature", "AAAAAAAAAAAAAAAAAAAAAAAAAAA=")];
 
     // Every accepted request below is one delivery (one `webhook-id` and `webhook-timestamp`, so one
-    // replay key), and the suite's kernel side admits a replay claim once per run (the adapter turns a lost
-    // claim into `R_REPLAYED`, plugin-loader adapters/auth.rs `admit`). So each is its own suite run.
+    // replay key). The replay claim is the kernel's, not the suite's (busbar 8c440e3c71, e1eff395b0: the
+    // suite reports the raw one-call answer), so each is still run alone only to keep every case a first
+    // delivery.
     let accepted = [
         AuthCase {
             req: request("POST", "/v1/webhooks/inbound", "", &all, SW_BODY, SW_NOW),
@@ -498,14 +545,15 @@ fn standard_webhooks_deliveries_are_identified_or_refused() {
             ),
             expect: Expect::NotMine,
         },
-        // The accepted delivery again, its padded-timestamp form included: the same replay key, a replay.
+        // The accepted delivery again, its padded-timestamp form included: the plugin identifies it again
+        // (one replay key); refusing the second claim of that key is the kernel's replay check.
         AuthCase {
             req: request("POST", "/v1/webhooks/inbound", "", &all, SW_BODY, SW_NOW),
-            expect: Expect::Rejected(R_REPLAYED),
+            expect: Expect::Subject(SENDER),
         },
         AuthCase {
             req: request("POST", "/v1/webhooks/inbound", "", &padded, SW_BODY, SW_NOW),
-            expect: Expect::Rejected(R_REPLAYED),
+            expect: Expect::Subject(SENDER),
         },
     ];
     suites::auth(&PLUGIN, SW_SETTINGS, needs_with(SW_SECRET), &cases);
@@ -554,18 +602,28 @@ fn the_secret_prefix_and_the_configured_tolerance() {
 
 // ---- settings: the migration of `open` ----
 
-/// A literal signing secret is no shape this plugin takes: the plugin did not exist in 1.5.5, so there
-/// is no older bag to convert (ARC-5, PRD-8). An upgrade boot leaves a string at the secret's
-/// position, and `open` refuses it `R_CONFIG` (DES-WEBHOOK-SIG-5 r3).
+/// Older settings hold the signing secret itself. An upgrade boot leaves that string at the secret's
+/// position, and `open` migrates it, never refuses it: it opens on the literal and answers the same
+/// settings with `CORE_CFG(LIFT)` naming the position, so core moves the literal to a secret file and
+/// writes the reference there. The suite then opens the settings core wrote (the reference, resolved
+/// to that literal) and finds them current.
 #[test]
-fn a_literal_signing_secret_is_refused() {
-    const BAG: &[u8] = br#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":"twilio-auth-token"}"#;
-    suites::migrate(
-        &PLUGIN,
-        BAG,
-        FakeNeeds::new(),
-        MigrateExpect::Refused(R_CONFIG),
-    );
+fn a_literal_signing_secret_is_lifted_not_refused() {
+    const LIFT: (u32, &str, &[u8]) = (core_cfg::LIFT, "", br#""/signing_secret""#);
+    for bag in [
+        &br#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":"twilio-auth-token"}"#[..],
+        br#"{"variant":"standard-webhooks","subject":"conformance-sender","signing_secret":"whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"}"#,
+    ] {
+        suites::migrate(
+            &PLUGIN,
+            bag,
+            FakeNeeds::new(),
+            MigrateExpect::Settled {
+                config: None,
+                core_cfg: &[LIFT],
+            },
+        );
+    }
 }
 
 /// A reference is the canonical shape: nothing is handed back.
@@ -605,7 +663,9 @@ fn settings_in_no_known_shape_are_refused() {
         br#"{"variant":"stripe","signing_secret":{"env":"X"}}"#,
         br#"{"variant":"standard-webhooks"}"#,
         br#"{"variant":"standard-webhooks","signing_secret":""}"#,
-        br#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":"x"}"#,
+        br#"{"variant":"standard-webhooks","signing_secret":"whsec_%%%"}"#,
+        br#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":" "}"#,
+        br#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":5}"#,
     ] {
         suites::migrate(
             &PLUGIN,

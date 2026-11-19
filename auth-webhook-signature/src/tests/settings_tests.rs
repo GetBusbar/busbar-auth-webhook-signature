@@ -6,8 +6,13 @@ use super::*;
 
 const SECRET: &str = r#""signing_secret":"twilio-auth-token""#;
 
-/// The refusal of a signing secret that is not a secret reference (DES-WEBHOOK-SIG-5 r3 §3).
-const NOT_A_REFERENCE: &str = "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}; a literal secret is not accepted";
+/// The refusal of a signing secret that is neither a secret reference nor an older literal
+/// (DES-WEBHOOK-SIG-5 r3 §3).
+const NOT_A_REFERENCE: &str =
+    "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}";
+
+/// The refusal of a secret, resolved or literal, that is blank.
+const NOT_SET: &str = "settings.signing_secret: the secret is not set";
 
 #[test]
 fn signing_keys_use_shared_byte_custody_without_a_length_cap() {
@@ -98,15 +103,19 @@ fn settings_refusals_name_what_is_wrong() {
         ),
         (
             r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":""}"#,
-            "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}; a literal secret is not accepted",
+            NOT_SET,
         ),
         (
             r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":" \t "}"#,
-            "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}; a literal secret is not accepted",
+            NOT_SET,
+        ),
+        (
+            r#"{"variant":"standard-webhooks","signing_secret":"whsec_%%%"}"#,
+            "settings.signing_secret: the secret is not a standard-webhooks secret (base64, optionally `whsec_`-prefixed)",
         ),
         (
             r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":5}"#,
-            "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}; a literal secret is not accepted",
+            NOT_A_REFERENCE,
         ),
         (
             r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":0}}"#,
@@ -118,7 +127,7 @@ fn settings_refusals_name_what_is_wrong() {
         ),
         (
             r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":1,"x":1}}"#,
-            "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}; a literal secret is not accepted",
+            NOT_A_REFERENCE,
         ),
     ];
     for (settings, want) in cases {
@@ -169,7 +178,7 @@ fn settings_refusals_follow_document_order() {
         r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":1}}"#,
     )
     .expect("an escaped key is its decoded name");
-    assert_eq!(escaped.signing_secret, Bound { handle: 1 });
+    assert!(matches!(escaped.signing_secret, Secret::Bound(1)));
     assert_eq!(
         parse(r#"{"x":1,"variant":"standard-webhooks","signing_secret":{"$secret":1},"tolerance_secs":"a"}"#)
             .err(),
@@ -192,33 +201,44 @@ fn settings_refusals_follow_document_order() {
     );
 }
 
-/// The whole document is judged well-formed, and nested below 128, before any member is (DES §4.4):
-/// a malformed tail outranks an earlier unknown key, and a value nested 128 deep is refused as
-/// not well-formed whatever key holds it. A 10,000-deep document is refused, not a stack overflow.
+/// The whole document is judged well-formed before any member is (DES §4.4): a malformed tail
+/// outranks an earlier unknown key. The reader never recurses, so a document nested 10,000 deep is
+/// refused for what it is (not an object, an unknown key, a wrong type), not a stack overflow.
 #[test]
-fn the_document_is_judged_well_formed_and_shallow_before_its_members() {
-    const NOT_WELL_FORMED: &str = "settings: not well-formed JSON";
+fn the_document_is_judged_well_formed_before_its_members_and_never_recursed_into() {
     let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
-    assert_eq!(parse(r#"{"x":1,"variant":"#).err(), Some(NOT_WELL_FORMED));
     assert_eq!(
-        parse(&nested(127)).err(),
-        Some("settings: must be a JSON object with variant and signing_secret; see the plugin README"),
-        "127 deep is within the limit"
+        parse(r#"{"x":1,"variant":"#).err(),
+        Some("settings: not well-formed JSON")
     );
-    for document in [
-        nested(128),
-        nested(10_000),
-        format!(
+    assert_eq!(
+        parse(&nested(10_000)).err(),
+        Some("settings: must be a JSON object with variant and signing_secret; see the plugin README")
+    );
+    assert_eq!(
+        parse(&format!(
             r#"{{"x":{},"variant":"standard-webhooks","signing_secret":{{"$secret":1}}}}"#,
             nested(10_000)
-        ),
-        format!(
+        ))
+        .err(),
+        Some("settings: an unknown key is set; the keys are `variant`, `origin`, `tolerance_secs`, `subject` and `signing_secret`")
+    );
+    assert_eq!(
+        parse(&format!(
             r#"{{"subject":{},"variant":"standard-webhooks","signing_secret":{{"$secret":1}}}}"#,
-            nested(128)
-        ),
-    ] {
-        assert_eq!(parse(&document).err(), Some(NOT_WELL_FORMED));
-    }
+            nested(10_000)
+        ))
+        .err(),
+        Some("settings: a value has the wrong type")
+    );
+    assert_eq!(
+        parse(&format!(
+            r#"{{"variant":"standard-webhooks","signing_secret":{}}}"#,
+            nested(10_000)
+        ))
+        .err(),
+        Some(NOT_A_REFERENCE)
+    );
 }
 
 /// The canonical shape only (DES-WEBHOOK-SIG-5 r3 §3): `null` is an absent `origin`, `tolerance_secs`
@@ -232,7 +252,6 @@ fn settings_in_no_canonical_shape_are_refused_with_a_remedy() {
         )
     };
     for secret in [
-        r#""t""#,
         "null",
         "true",
         r#"["t"]"#,
@@ -284,51 +303,63 @@ fn settings_in_no_canonical_shape_are_refused_with_a_remedy() {
     );
 }
 
-/// The signing secret is a bound reference, and what `split` keeps apart.
+/// The signing secret is a bound reference in current settings; older settings hold the secret
+/// itself, and are read as the signing key that secret makes (the same key `open` makes from a
+/// resolved reference), never refused.
 #[test]
-fn the_signing_secret_is_a_bound_reference() {
+fn the_signing_secret_is_a_bound_reference_or_an_older_literal() {
     let bound = parse(
         r#"{"variant":"standard-webhooks","signing_secret":{"$secret":7},"tolerance_secs":0,"subject":" "}"#,
     )
     .expect("a bound reference");
-    let (config, secret) = bound.split();
-    assert_eq!(secret, Bound { handle: 7 });
-    assert_eq!(config.variant, Variant::StandardWebhooks);
-    assert_eq!(config.tolerance_secs, Some(0));
-    assert_eq!(config.subject, " ", "whitespace is retained");
+    assert!(matches!(bound.signing_secret, Secret::Bound(7)));
+    assert_eq!(bound.variant, Variant::StandardWebhooks);
+    assert_eq!(bound.tolerance_secs, Some(0));
+    assert_eq!(
+        bound.subject.as_deref(),
+        Some(" "),
+        "whitespace is retained"
+    );
 
     let literal = parse(&format!(
         r#"{{"variant":"twilio","origin":"wss://edge.example.com",{SECRET}}}"#
-    ));
-    assert_eq!(
-        literal.err(),
-        Some(NOT_A_REFERENCE),
-        "a literal is not a reference"
-    );
-    let twilio = parse(
-        r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":1}}"#,
+    ))
+    .expect("an older literal is migrated, not refused");
+    let Secret::Literal(key) = literal.signing_secret else {
+        panic!("a literal is read as a literal");
+    };
+    assert_eq!(&key[..], b"twilio-auth-token");
+
+    let padded = parse(
+        r#"{"variant":"standard-webhooks","signing_secret":" whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw\n"}"#,
     )
-    .expect("a bound reference");
-    let (config, _) = twilio.split();
-    assert_eq!(config.subject, "webhook-signature:twilio", "the default");
+    .expect("an older literal");
+    let Secret::Literal(key) = padded.signing_secret else {
+        panic!("a literal is read as a literal");
+    };
+    let resolved = signing_key(
+        Variant::StandardWebhooks,
+        b"whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+    )
+    .expect("the same secret, resolved");
+    assert_eq!(&key[..], &resolved[..]);
 }
 
-/// No secret reaches a formatted line: a literal is refused with a line that never quotes it, and an
-/// accepted document's Debug shows no document text.
+/// No secret reaches a formatted line: a refused literal's line never quotes it, and an accepted
+/// document's Debug shows no document text, a literal secret included.
 #[test]
 fn the_signing_secret_is_never_formatted() {
-    let refused = parse(&format!(
-        r#"{{"variant":"twilio","origin":"wss://edge.example.com",{SECRET}}}"#
-    ))
-    .expect_err("a literal is refused");
-    assert!(!refused.contains("twilio-auth-token"), "{refused}");
-    let settings = parse(
+    let refused = parse(r#"{"variant":"standard-webhooks","signing_secret":"not%base64%"}"#)
+        .expect_err("a literal that is no key is refused");
+    assert!(!refused.contains("not%base64%"), "{refused}");
+    for settings in [
         r#"{"variant":"twilio","origin":"wss://edge.example.com","subject":"who-sends","signing_secret":{"$secret":9}}"#,
-    )
-    .expect("settings");
-    let shown = format!("{settings:?}");
-    for text in ["edge.example.com", "who-sends", "9"] {
-        assert!(!shown.contains(text), "{shown}");
+        r#"{"variant":"twilio","origin":"wss://edge.example.com","subject":"who-sends","signing_secret":"twilio-auth-token"}"#,
+    ] {
+        let shown = format!("{:?}", parse(settings).expect("settings"));
+        for text in ["edge.example.com", "who-sends", "9", "twilio-auth-token"] {
+            assert!(!shown.contains(text), "{shown}");
+        }
     }
 }
 
@@ -399,7 +430,7 @@ fn twilio_origin_ports_are_validated_without_changing_signed_authorities() {
 /// added when absent, removed when present, and nothing otherwise.
 #[test]
 fn the_twilio_url_is_also_tried_with_the_default_port_added_or_removed() {
-    let toggled = config::origin_with_default_port_toggled;
+    let toggled = |origin: &str| config::parts(origin)?.default_port_toggled();
     assert_eq!(
         toggled("https://h.example").as_deref(),
         Some("https://h.example:443")

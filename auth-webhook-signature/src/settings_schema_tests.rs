@@ -88,7 +88,8 @@ fn settings_schema_matches_the_settings_parser() {
     check(&cases);
 }
 
-/// The signing secret: a bound reference, required, and nothing else (no literal string).
+/// The signing secret: a bound reference, required, and nothing else in the schema (no literal
+/// string: that is the older shape, which only the parser takes).
 #[test]
 fn settings_schema_takes_the_signing_secret_as_a_reference() {
     let standard = |secret: Option<&str>| match secret {
@@ -97,10 +98,6 @@ fn settings_schema_takes_the_signing_secret_as_a_reference() {
     };
     check(&[
         (standard(None), false),
-        (
-            standard(Some(r#""whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw""#)),
-            false,
-        ),
         (standard(Some(r#"{"$secret": 1}"#)), true),
         (standard(Some(r#"{"$secret": 65535}"#)), true),
         (standard(Some(r#"{"$secret": 0}"#)), false),
@@ -113,6 +110,17 @@ fn settings_schema_takes_the_signing_secret_as_a_reference() {
         (standard(Some(r#"["secret"]"#)), false),
         (standard(Some("true")), false),
     ]);
+    // The schema names the current shape only. Older settings hold the secret itself: no shape
+    // the schema names, and the parser takes them all the same (`open` migrates them).
+    let literal = standard(Some(r#""whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw""#));
+    let schema = settings_profile::json(SETTINGS_SCHEMA.as_bytes());
+    let validator = settings_profile::validator(&schema).expect("valid settings schema");
+    let instance = settings_profile::instance(literal.as_bytes()).expect("settings instance");
+    assert!(!validator.is_valid(&instance), "schema: {literal}");
+    assert!(
+        Settings::parse(literal.as_bytes()).is_ok(),
+        "parser: {literal}"
+    );
 }
 
 #[test]
@@ -153,10 +161,10 @@ fn settings_schema_defaults_are_the_parsers() {
         } else {
             with_secret(&format!(r#"{{"variant":"{variant}"}}"#))
         };
-        let (config, _) = Settings::parse(settings.as_bytes()).unwrap().split();
+        let settings = Settings::parse(settings.as_bytes()).unwrap();
         assert_eq!(
             schema["allOf"][0][branch]["properties"]["subject"]["default"],
-            config.subject
+            settings.variant.default_subject()
         );
     }
 }

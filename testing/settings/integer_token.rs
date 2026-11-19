@@ -13,13 +13,49 @@ use jsonschema::{Keyword, ValidationError, Validator};
 /// trait (the representation's owned node type) rather than through the crate behind it.
 pub type Value = <jsonschema::json::SerdeJson as jsonschema::json::Json>::StringBuffer;
 
-/// `text` as a JSON value, read by sonic-rs.
+/// `text` (a schema or any document a test states) as a JSON value: sonic-rs's own document,
+/// copied node by node into `jsonschema`'s value type. sonic-rs never fills that third-party type
+/// itself: with sonic-rs `arbitrary_precision` on, a number would reach it as sonic's exact-number
+/// token map (`{"$sonic_rs::private::JsonNumber": "65535"}`) instead of a number (busbar 3605289444:
+/// a third-party type is never filled by the exact reader). A number is the first of `u64`, `i64`
+/// and `f64` that holds it.
 ///
 /// # Panics
 /// When `text` is not JSON: a test states its documents.
 #[must_use]
 pub fn json(text: &[u8]) -> Value {
-    sonic_rs::from_slice(text).expect("a test states JSON")
+    let document: sonic_rs::Value = sonic_rs::from_slice(text).expect("a test states JSON");
+    foreign(&document)
+}
+
+/// One node of sonic-rs's document as `jsonschema`'s value.
+fn foreign(node: &sonic_rs::Value) -> Value {
+    use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait};
+    match node.get_type() {
+        JsonType::Null => Value::Null,
+        JsonType::Boolean => Value::Bool(node.as_bool() == Some(true)),
+        JsonType::Number => match (node.as_u64(), node.as_i64()) {
+            (Some(unsigned), _) => Value::from(unsigned),
+            (None, Some(signed)) => Value::from(signed),
+            (None, None) => Value::from(node.as_f64().expect("a JSON number")),
+        },
+        JsonType::String => Value::String(node.as_str().unwrap_or_default().to_owned()),
+        JsonType::Array => Value::Array(
+            node.as_array()
+                .map(|items| items.iter().map(foreign).collect())
+                .unwrap_or_default(),
+        ),
+        JsonType::Object => Value::Object(
+            node.as_object()
+                .map(|members| {
+                    members
+                        .iter()
+                        .map(|(key, value)| (key.to_owned(), foreign(value)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ),
+    }
 }
 
 /// The standard JSON Schema 2020-12 validator of `schema`, without the Busbar profile.

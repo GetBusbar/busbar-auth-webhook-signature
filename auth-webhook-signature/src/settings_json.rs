@@ -7,11 +7,10 @@
 //! The document is judged in this order, the first refusal winning:
 //! 1. well-formed JSON: sonic-rs's validating skip over the whole document, trailing bytes and UTF-8
 //!    included;
-//! 2. nesting below [`MAX_DEPTH`], walked through sonic-rs's own strict iterators;
-//! 3. one JSON object;
-//! 4. its members in document order: an unknown key, a key set twice, then the value's type and
+//! 2. one JSON object;
+//! 3. its members in document order: an unknown key, a key set twice, then the value's type and
 //!    token;
-//! 5. a missing `variant`, then a missing `signing_secret`.
+//! 4. a missing `variant`, then a missing `signing_secret`.
 //!
 //! [`crate::Settings::parse`] then applies the cross-field rules. Every refusal is a
 //! `&'static str` naming the field; no parser error text is read or returned, and no value is
@@ -19,11 +18,9 @@
 
 use sonic_rs::{JsonType, JsonValueTrait, LazyValue};
 
-use crate::{Bound, Settings, Variant};
+use busbar_plugin_abi::secure::SecureVec;
 
-/// The nesting depth refused (the outer container is depth 1), and the text that refuses it: the
-/// limit serde_json's recursion check sets.
-const MAX_DEPTH: usize = 128;
+use crate::{Secret, Settings, Variant};
 
 const NOT_WELL_FORMED: &str = "settings: not well-formed JSON";
 const NOT_AN_OBJECT: &str =
@@ -36,9 +33,11 @@ const TOLERANCE_RANGE: &str = "settings.tolerance_secs: out of range, a count of
 const VARIANT_REQUIRED: &str = "settings.variant: required, `twilio` or `standard-webhooks`";
 const VARIANT_UNKNOWN: &str = "settings.variant: must be `twilio` or `standard-webhooks`";
 const SECRET_REQUIRED: &str = "settings.signing_secret: required";
-/// The refusal of a signing secret that is not a reference, with the remedy: the `env` and `file`
-/// shorthands are the ones busbar-secret-env and busbar-secret-file declare (DES-WEBHOOK-SIG-5 r3 §3).
-const NOT_A_REFERENCE: &str = "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}; a literal secret is not accepted";
+/// The refusal of a signing secret that is neither a reference nor a 1.x literal, with the remedy:
+/// the `env` and `file` shorthands are the ones busbar-secret-env and busbar-secret-file declare
+/// (DES-WEBHOOK-SIG-5 r3 §3).
+const NOT_A_REFERENCE: &str =
+    "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}";
 
 /// The settings document as its members state it; the cross-field rules are the caller's.
 ///
@@ -46,46 +45,15 @@ const NOT_A_REFERENCE: &str = "settings.signing_secret: must be a secret referen
 /// The refusal line of the first rule the document breaks.
 pub(crate) fn read(bytes: &[u8]) -> Result<Settings, &'static str> {
     // Every error of this read is the document's syntax (it reads from memory, into no type), so
-    // each one is the same line whatever sonic-rs calls it.
-    let document: LazyValue<'_> = sonic_rs::from_slice(bytes).map_err(|_| NOT_WELL_FORMED)?;
-    within_depth(document.as_raw_str(), 0)?;
+    // each one is the same line whatever sonic-rs calls it. The bytes are checked as UTF-8 first:
+    // sonic-rs's lazy reader takes its raw text as UTF-8 unchecked (a debug assertion only), so
+    // invalid bytes must never reach it.
+    let text = std::str::from_utf8(bytes).map_err(|_| NOT_WELL_FORMED)?;
+    let document: LazyValue<'_> = sonic_rs::from_str(text).map_err(|_| NOT_WELL_FORMED)?;
     if document.get_type() != JsonType::Object {
         return Err(NOT_AN_OBJECT);
     }
     members(document.as_raw_str())
-}
-
-/// Whether every container in `raw` (one validated JSON value) nests below [`MAX_DEPTH`]. `depth`
-/// is the depth of the container holding `raw`.
-fn within_depth(raw: &str, depth: usize) -> Result<(), &'static str> {
-    match raw.as_bytes().first() {
-        Some(b'{') => {
-            let depth = deeper(depth)?;
-            for entry in sonic_rs::to_object_iter(raw) {
-                let (_, value) = entry.map_err(|_| NOT_WELL_FORMED)?;
-                within_depth(value.as_raw_str(), depth)?;
-            }
-            Ok(())
-        }
-        Some(b'[') => {
-            let depth = deeper(depth)?;
-            for item in sonic_rs::to_array_iter(raw) {
-                let item = item.map_err(|_| NOT_WELL_FORMED)?;
-                within_depth(item.as_raw_str(), depth)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn deeper(depth: usize) -> Result<usize, &'static str> {
-    let depth = depth + 1;
-    if depth >= MAX_DEPTH {
-        Err(NOT_WELL_FORMED)
-    } else {
-        Ok(depth)
-    }
 }
 
 /// The five keys, each a bit of the seen mask.
@@ -185,17 +153,21 @@ fn tolerance(token: &str) -> Result<u64, &'static str> {
     }
 }
 
-/// `signing_secret`: a bound reference, an object of exactly one member, `$secret`, holding a `u64`
-/// token (its range is [`crate::Settings::parse`]'s). Any other value is refused; a string's text is
-/// never read.
-fn secret_of(value: &LazyValue<'_>) -> Result<Bound, &'static str> {
+/// `signing_secret`: a bound reference (an object of exactly one member, `$secret`, holding a `u64`
+/// token, its range [`crate::Settings::parse`]'s), or a string, the 1.x literal core leaves in place
+/// on an unstamped boot (IF §12.7 `bind_any`), copied into wiping memory. Any other value is refused.
+fn secret_of(value: &LazyValue<'_>) -> Result<Secret, &'static str> {
     match value.get_type() {
         JsonType::Object => bound(value.as_raw_str()),
+        JsonType::String => value
+            .as_str()
+            .map(|literal| Secret::Literal(SecureVec::from(literal.as_bytes())))
+            .ok_or(NOT_A_REFERENCE),
         _ => Err(NOT_A_REFERENCE),
     }
 }
 
-fn bound(raw: &str) -> Result<Bound, &'static str> {
+fn bound(raw: &str) -> Result<Secret, &'static str> {
     let mut members = sonic_rs::to_object_iter(raw);
     let (key, handle) = match members.next() {
         Some(entry) => entry.map_err(|_| NOT_WELL_FORMED)?,
@@ -208,6 +180,6 @@ fn bound(raw: &str) -> Result<Bound, &'static str> {
         return Err(NOT_A_REFERENCE);
     }
     sonic_rs::from_str::<u64>(handle.as_raw_str())
-        .map(|handle| Bound { handle })
+        .map(Secret::Bound)
         .map_err(|_| NOT_A_REFERENCE)
 }

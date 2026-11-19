@@ -1,32 +1,72 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Boot-time derivations from the settings: run once when an instance is built, never per request,
-//! so this module is deliberately outside the request-path marker.
+//! The `twilio` origin, read once when an instance is built, never per request, so this module is
+//! deliberately outside the request-path marker.
 
-/// `origin` (`scheme://authority`) with its scheme's default port added when it has none, or
-/// removed when it is that default: the other form of the URL Twilio's reference validators accept.
-/// The defaults are `https`/`wss` 443 and `http`/`ws` 80. `None` = no toggle applies: the scheme
-/// has no known default port, or the origin carries an explicit non-default port.
-#[must_use]
-pub(crate) fn origin_with_default_port_toggled(origin: &str) -> Option<String> {
+/// A `twilio` origin's parts.
+pub(crate) struct Origin<'a> {
+    scheme: &'a str,
+    /// The origin through its host: the scheme, any userinfo, and the host.
+    to_host: &'a str,
+    /// The port it states.
+    port: Option<&'a str>,
+}
+
+/// `origin` read as `scheme://authority` with nothing after the authority; `None` = not one. The
+/// authority is never normalized: it is signed as written. Its host ends at its closing `]`, or at
+/// its only `:`, and an explicit port is digits.
+pub(crate) fn parts(origin: &str) -> Option<Origin<'_>> {
     let (scheme, authority) = origin.split_once("://")?;
-    let default = match scheme.to_ascii_lowercase().as_str() {
-        "https" | "wss" => "443",
-        "http" | "ws" => "80",
+    let scheme_is_valid = !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    let authority_is_valid = !authority.contains(['/', '?', '#'])
+        && !authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control());
+    if !(scheme_is_valid && authority_is_valid) {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port);
+    let host_len = match host_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.find(']').filter(|inside| *inside > 0)? + 2,
+        None => host_port.find(':').unwrap_or(host_port.len()),
+    };
+    let after_host = &host_port[host_len..];
+    let port = match after_host.strip_prefix(':') {
+        Some(port) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => Some(port),
+        None if after_host.is_empty() => None,
         _ => return None,
     };
+    (host_len > 0).then_some(Origin {
+        scheme,
+        to_host: &origin[..origin.len() - after_host.len()],
+        port,
+    })
+}
 
-    let host_at = authority.rfind('@').map_or(0, |at| at + 1);
-    let host = &authority[host_at..];
-    match host.rfind(':') {
-        Some(colon)
-            if !host[colon + 1..].is_empty()
-                && host[colon + 1..].bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            (&host[colon + 1..] == default)
-                .then(|| format!("{scheme}://{}{}", &authority[..host_at], &host[..colon]))
+impl Origin<'_> {
+    /// The origin with its scheme's default port added when it states none, or removed when it
+    /// states that default: the other form of the URL Twilio's reference validators accept. The
+    /// defaults are `https`/`wss` 443 and `http`/`ws` 80. `None` = no toggle applies: the scheme
+    /// has no known default port, or the origin states another port.
+    pub(crate) fn default_port_toggled(&self) -> Option<String> {
+        let is = |scheme: &str| self.scheme.eq_ignore_ascii_case(scheme);
+        let default = if is("https") || is("wss") {
+            "443"
+        } else if is("http") || is("ws") {
+            "80"
+        } else {
+            return None;
+        };
+        match self.port {
+            None => Some(format!("{}:{default}", self.to_host)),
+            Some(port) if port == default => Some(self.to_host.to_owned()),
+            Some(_) => None,
         }
-        _ => Some(format!("{origin}:{default}")),
     }
 }

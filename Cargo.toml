@@ -60,8 +60,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "b43e2593c15b1628724fd22998aa6f988c809572" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "b43e2593c15b1628724fd22998aa6f988c809572" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "49f256a5858b2ac42050bc306576cf4b936ab07d" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "49f256a5858b2ac42050bc306576cf4b936ab07d" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -168,7 +168,7 @@ ulid = "1"
 # every workspace linking busbar-contract carries core's two YAML rows (busbar Cargo.toml [patch.crates-io]).
 [patch.'https://github.com/GetBusbar/busbar']
 # The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "b43e2593c15b1628724fd22998aa6f988c809572", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "49f256a5858b2ac42050bc306576cf4b936ab07d", version = "=1.6.0" }
 
 [patch.crates-io]
 # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 0e2eb88c4dd50e97bbf3f83ed5bbdc0aa2a3bd4e Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
