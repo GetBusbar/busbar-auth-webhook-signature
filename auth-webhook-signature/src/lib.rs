@@ -14,7 +14,7 @@
 //!
 //! ## What the plugin declares
 //!
-//! `D_CRED_HEADER` and `D_CARRIER` `x-twilio-signature` and `webhook-signature` (the headers its credential rides in),
+//! `D_CARRIER` `x-twilio-signature` and `webhook-signature` (the headers its credential rides in),
 //! `FB_NEEDS_BODY` (both signatures cover the body), `D_BODY_MAX` (the most body bytes a signature
 //! covers, one MiB), `D_SECRET_PATH` `/signing_secret`, and
 //! the settings schema. An instance answers `NOT_MINE` when its variant's header is absent, so a
@@ -569,10 +569,8 @@ impl Open for WebhookSignature {
             .facts(auth::FB_NEEDS_BODY)
             .schema(SETTINGS_SCHEMA)
             .secret_path(SECRET_PATH)
-            .item_text(auth::tag::D_CRED_HEADER, TWILIO_SIGNATURE_HEADER)
-            .item_text(auth::tag::D_CRED_HEADER, WEBHOOK_SIGNATURE_HEADER)
-            // Both names until E01 phase 2 (the cohort engine reads only D_CRED_HEADER): each signature
-            // header carries the credential itself, raw (no scheme word, no proof flag).
+            // D_CARRIER: each signature header carries the credential itself, raw (no scheme word, no
+            // proof flag).
             .item_pod_nested(auth::tag::D_CARRIER, &HEADER_CARRIER, |carrier| {
                 carrier.put_text(auth::tag::DC_FIELD, TWILIO_SIGNATURE_HEADER)
             })
