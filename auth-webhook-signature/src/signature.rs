@@ -4,13 +4,15 @@
 //! THE SIGNATURES THEMSELVES: what each variant signs, and the constant-time check of a presented
 //! signature against it. No settings and no I/O. The MACs are the host's (`HostExt::hmac`, IF §5.2:
 //! HMAC-SHA1 for `twilio`, HMAC-SHA256 for `standard-webhooks`), every tag compared with the host
-//! `Digest::ct_eq`. The host's HMAC takes one contiguous message, so a request's signed message is
-//! built once, in buffers allocated at their bound and released when the call returns. They only
-//! ever hold request data (never the key), and nothing outlives the call.
+//! `Digest::ct_eq`. The Standard Webhooks message is handed to the host as parts (`HostExt::hmac_parts`,
+//! core 3.0), so the body is MACed where it lies and never copied. The Twilio message is not a
+//! concatenation of request bytes (its parameters are decoded, sorted and deduplicated), so it is built
+//! once, in buffers allocated at their bound and released when the call returns. They only ever hold
+//! request data (never the key), and nothing outlives the call.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt};
+use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::secure::SecureVec;
 
 /// Lower-case hex digits.
@@ -222,6 +224,9 @@ fn under<'m>(message: &'m mut [u8], room: usize, origin: &[u8]) -> &'m [u8] {
 /// computed over the one message buffer and both are compared when an alternate exists, whichever
 /// matches.
 ///
+/// A match answers the SHA-256 of the signed message under the configured origin: the one name of
+/// this signed request whichever origin spelling it was signed with, which its replay claim keys on.
+///
 /// # Errors
 /// The reason word of a form body or signature that is refused, or the host's crypto failing.
 pub(crate) fn twilio_verify(
@@ -231,7 +236,7 @@ pub(crate) fn twilio_verify(
     alternate_origin: Option<&[u8]>,
     form: Option<&[u8]>,
     presented: &[u8],
-) -> Result<(), Refused> {
+) -> Result<Digest, Refused> {
     const MISMATCH: Refused = Refused::Reject("twilio-mismatch");
     let room = url
         .origin
@@ -246,11 +251,11 @@ pub(crate) fn twilio_verify(
         let signed = under(&mut message, room, origin);
         matched |= h.hmac(Hash::Sha1, key, signed)?.ct_eq(tag.bytes());
     }
-    if matched {
-        Ok(())
-    } else {
-        Err(MISMATCH)
+    if !matched {
+        return Err(MISMATCH);
     }
+    let signed = under(&mut message, room, url.origin);
+    Ok(h.digest(Hash::Sha256, signed)?)
 }
 
 /// The value of query parameter `name` in `query` (raw, not decoded); `None` = absent.
@@ -304,15 +309,10 @@ fn parse_timestamp(digits: &[u8]) -> Option<u64> {
     })
 }
 
-/// The Standard Webhooks signed message, `id.timestamp.body`, allocated once at its length.
-fn standard_message(id: &[u8], timestamp: &[u8], body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(id.len() + timestamp.len() + body.len() + 2);
-    out.extend_from_slice(id);
-    out.push(b'.');
-    out.extend_from_slice(timestamp);
-    out.push(b'.');
-    out.extend_from_slice(body);
-    out
+/// The Standard Webhooks signed message, `id.timestamp.body`, as the five parts the host MACs in order
+/// (`HostExt::hmac_parts`, core 3.0): nothing is allocated and no byte of the body is copied.
+fn standard_parts<'a>(id: &'a [u8], timestamp: &'a [u8], body: &'a [u8]) -> [&'a [u8]; 5] {
+    [id, b".", timestamp, b".", body]
 }
 
 /// One Standard Webhooks message, as much of it as its signature reads.
@@ -349,8 +349,8 @@ pub(crate) fn standard_webhooks_verify(
     if now.abs_diff(ts) > tolerance_secs {
         return Err(Refused::Reject("stale"));
     }
-    let signed = standard_message(message.id, timestamp, message.body);
-    let expected = h.hmac(Hash::Sha256, key, &signed)?;
+    let signed = standard_parts(message.id, timestamp, message.body);
+    let expected = h.hmac_parts(Hash::Sha256, key, &signed)?;
     let matched = message
         .signatures
         .trim_ascii()

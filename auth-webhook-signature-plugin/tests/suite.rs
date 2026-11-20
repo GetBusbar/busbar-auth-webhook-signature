@@ -600,6 +600,74 @@ fn the_secret_prefix_and_the_configured_tolerance() {
     suites::auth(&PLUGIN, ZERO, needs_with(SW_SECRET), &cases);
 }
 
+// ---- the body bound the image states (D_BODY_MAX) ----
+
+/// The most body bytes the image says its signature covers: its describe's `D_BODY_MAX`. Core reads
+/// no more than this before it calls `verify` on a signed route, and refuses a longer body itself.
+const STATED_BODY_MAX: usize = 1_048_576;
+
+/// A Standard Webhooks `v1` signature of `body` under [`SW_SECRET`], made here with `ring`.
+fn sw_sign(id: &str, timestamp: &str, body: &[u8]) -> String {
+    let secret = STANDARD
+        .decode(&SW_SECRET["whsec_".len()..])
+        .expect("the sample secret is base64");
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
+    let mut signed = hmac::Context::with_key(&key);
+    for part in [id.as_bytes(), b".", timestamp.as_bytes(), b".", body] {
+        signed.update(part);
+    }
+    format!("v1,{}", STANDARD.encode(signed.sign().as_ref()))
+}
+
+/// The bound is the image's own statement, so the image holds to it: a body of exactly the stated
+/// size verifies, and one byte more is refused although its signature is right. Core never hands
+/// such a body over (it is refused before `verify`); a host that did would still not be told the
+/// sender is verified.
+#[test]
+fn a_body_over_the_stated_bound_is_refused_whatever_its_signature() {
+    let at_bound = vec![b'a'; STATED_BODY_MAX];
+    let over = vec![b'a'; STATED_BODY_MAX + 1];
+    let (at_sig, over_sig) = (
+        sw_sign(SW_ID, SW_TS, &at_bound),
+        sw_sign(SW_ID, SW_TS, &over),
+    );
+    let at_lines = [
+        line("webhook-id", SW_ID),
+        line("webhook-timestamp", SW_TS),
+        line("webhook-signature", &at_sig),
+    ];
+    let over_lines = [
+        line("webhook-id", SW_ID),
+        line("webhook-timestamp", SW_TS),
+        line("webhook-signature", &over_sig),
+    ];
+    let cases = [
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &at_lines,
+                &at_bound,
+                SW_NOW,
+            ),
+            expect: Expect::Subject("conformance-sender"),
+        },
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &over_lines,
+                &over,
+                SW_NOW,
+            ),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+    ];
+    suites::auth(&PLUGIN, SW_SETTINGS, needs_with(SW_SECRET), &cases);
+}
+
 // ---- settings: the migration of `open` ----
 
 /// Older settings hold the signing secret itself. An upgrade boot leaves that string at the secret's
@@ -693,4 +761,51 @@ fn a_secret_that_is_no_key_refuses_the_open() {
             MigrateExpect::Refused(R_CONFIG),
         );
     }
+}
+
+/// E01 (1.6 names, phase 1): the image states its credential carriers by BOTH names until phase 2 retires
+/// D_CRED_HEADER (NEEDS AUTH-PLUGINS-SWITCH): `D_CARRIER`, which the loader reads as the instance's carriers, and
+/// `D_CRED_HEADER`, which an engine older than the cred_headers union still reads.
+#[test]
+fn the_image_states_its_carriers_as_d_carrier_and_d_cred_header() {
+    let harness =
+        busbar_plugin_test::suites::harness::Harness::admit(&PLUGIN, needs_with(TOKEN.as_bytes()))
+            .expect("the image is admitted");
+    let port = harness
+        .open_auth("webhook-signature", TWILIO)
+        .unwrap_or_else(|e| panic!("open refused the settings: {e:?}"));
+    let stated: Vec<(String, String, Option<String>, bool)> = port
+        .carriers()
+        .iter()
+        .map(|c| {
+            (
+                format!("{:?}", c.place),
+                c.field.to_string(),
+                c.scheme.as_deref().map(str::to_owned),
+                c.proof,
+            )
+        })
+        .collect();
+    let expected: &[(&str, Option<&str>)] =
+        &[("x-twilio-signature", None), ("webhook-signature", None)];
+    assert_eq!(
+        stated,
+        expected
+            .iter()
+            .map(|(field, scheme)| (
+                "Header".to_owned(),
+                (*field).to_owned(),
+                scheme.map(str::to_owned),
+                false
+            ))
+            .collect::<Vec<_>>(),
+        "D_CARRIER: one header carrier per credential line, no proof flag"
+    );
+    // D_CRED_HEADER is still stated: every carrier field is among the cred headers (the loader joins both names).
+    let cred: Vec<&str> = port.cred_headers().iter().map(|h| &**h).collect();
+    assert_eq!(
+        cred,
+        expected.iter().map(|(field, _)| *field).collect::<Vec<_>>(),
+        "the cred headers are exactly the carrier fields, once each"
+    );
 }

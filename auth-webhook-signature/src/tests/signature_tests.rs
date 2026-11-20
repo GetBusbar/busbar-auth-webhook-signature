@@ -303,18 +303,25 @@ fn a_stack_decoded_tag_is_the_owned_decode_of_every_value_that_can_be_a_tag() {
     }
 }
 
-/// The Standard Webhooks message is `id.timestamp.body`, and the timestamp is a decimal count of
-/// seconds, surrounding ASCII whitespace ignored.
+/// The Standard Webhooks message is `id.timestamp.body`, handed to the host as five parts that borrow
+/// the request (the body part IS the request's body: same address, same length, no copy), and the
+/// timestamp is a decimal count of seconds, surrounding ASCII whitespace ignored.
 #[test]
 fn the_standard_webhooks_message_and_timestamp() {
+    let body: &[u8] = br#"{"test": 2432232314}"#;
+    let parts = standard_parts(b"msg_p5jXN8AQM9LWM0D4loKWxJek", b"1614265330", body);
     assert_eq!(
-        standard_message(
-            b"msg_p5jXN8AQM9LWM0D4loKWxJek",
-            b"1614265330",
-            br#"{"test": 2432232314}"#
-        ),
+        parts.concat(),
         br#"msg_p5jXN8AQM9LWM0D4loKWxJek.1614265330.{"test": 2432232314}"#.to_vec()
     );
+    assert!(
+        core::ptr::eq(parts[4], body),
+        "the body is signed where it lies"
+    );
+    assert_eq!(parts[1], b".");
+    assert_eq!(parts[3], b".");
+    // An empty id, timestamp or body is still its own part: the separators never move.
+    assert_eq!(standard_parts(b"", b"", b"").concat(), b"..".to_vec());
     assert_eq!(timestamp(b"1614265330"), Some(1_614_265_330));
     assert_eq!(timestamp(b" \t1614265330\t "), Some(1_614_265_330));
     assert_eq!(timestamp(b"0"), Some(0));

@@ -9,7 +9,8 @@ const SECRET: &str = r#""signing_secret":"twilio-auth-token""#;
 /// The refusal of a signing secret that is neither a secret reference nor an older literal
 /// (DES-WEBHOOK-SIG-5 r3 §3).
 const NOT_A_REFERENCE: &str =
-    "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}";
+    "settings.signing_secret: must be a secret reference ({<secret source>: ...}, \
+     bound by core to {\"$secret\": n})";
 
 /// The refusal of a secret, resolved or literal, that is blank.
 const NOT_SET: &str = "settings.signing_secret: the secret is not set";

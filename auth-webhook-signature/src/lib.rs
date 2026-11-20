@@ -4,7 +4,9 @@
 //! # busbar-auth-webhook-signature — an inbound request signed by its sender, one auth-kind plugin (MIN-3)
 //!
 //! [`WebhookSignature`] implements the SDK's `Auth` kind trait (`verify` only: pure compute, no Need) and
-//! `Open`. A Twilio GET or HEAD signs the URL alone. Verified Standard Webhooks replay keys use
+//! `Open`. A Twilio GET or HEAD signs the URL alone. A verified Twilio request's replay key is
+//! `twilio-sha256/<hex SHA-256 of the signed message>`, held for the longest claim core keeps (a
+//! Twilio signature has no nonce or timestamp). Verified Standard Webhooks replay keys use
 //! `standard-webhooks/<webhook-timestamp>/<webhook-id>` for UTF-8 ids and
 //! `standard-webhooks-raw/<webhook-timestamp>/<lower-case hex>` for ids that are not UTF-8; a key over the
 //! 256 bytes the kernel's replay claim takes is the digest form
@@ -12,9 +14,9 @@
 //!
 //! ## What the plugin declares
 //!
-//! `D_CRED_HEADER` `x-twilio-signature` and `webhook-signature` (core strips them upstream whatever the
-//! verdict, and routes a request whose route names `x-twilio-signature` to the instances whose image
-//! declares it), `FB_NEEDS_BODY` (both signatures cover the body), `D_SECRET_PATH` `/signing_secret`, and
+//! `D_CRED_HEADER` and `D_CARRIER` `x-twilio-signature` and `webhook-signature` (the headers its credential rides in),
+//! `FB_NEEDS_BODY` (both signatures cover the body), `D_BODY_MAX` (the most body bytes a signature
+//! covers, one MiB), `D_SECRET_PATH` `/signing_secret`, and
 //! the settings schema. An instance answers `NOT_MINE` when its variant's header is absent, so a
 //! `twilio` and a `standard-webhooks` instance in one chain are not ambiguous. A verified
 //! `standard-webhooks` request additionally answers `STRIP` for `webhook-id` and `webhook-timestamp`, the
@@ -59,7 +61,7 @@ use std::sync::{Mutex, PoisonError};
 
 use busbar_plugin_abi::auth::{self, AuthReq};
 use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::{level, Hash, Host, HostExt};
+use busbar_plugin_abi::host::{level, Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::need::{need, ChainBytes, SecretHandle};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{core_cfg, settled, tag, Full, Out, Writer};
@@ -88,12 +90,28 @@ const WEBHOOK_ID_HEADER: &str = "webhook-id";
 const WEBHOOK_TIMESTAMP_HEADER: &str = "webhook-timestamp";
 /// The Standard Webhooks signature-list header.
 const WEBHOOK_SIGNATURE_HEADER: &str = "webhook-signature";
+/// The head of a D_CARRIER item for a request header that carries the credential itself (no proof flag).
+const HEADER_CARRIER: auth::CarrierRec = auth::CarrierRec {
+    place: auth::CF_HEADER,
+    flags: 0,
+};
 
 /// The Standard Webhooks default tolerance, either direction: five minutes.
 pub(crate) const DEFAULT_TOLERANCE_SECS: u64 = 300;
 
+/// The most body bytes a signature of this image covers: its `D_BODY_MAX` (auth 4.0). Both variants
+/// sign the body itself, so core must read it before `verify`; this is how much it reads. A longer
+/// body is refused by core before any `verify`, and by [`WebhookSignature::judge`] if a host hands
+/// one over anyway. One MiB: a webhook is an event notice, and no sender this image verifies sends
+/// one near it.
+pub(crate) const MAX_SIGNED_BODY: u64 = 1_048_576;
+
 /// The most bytes a replay claim key may have (IF §8.3 `ReplayRec`).
 pub(crate) const MAX_REPLAY_KEY: usize = 256;
+
+/// The longest a replay claim is held, in seconds: the top of the `ReplayRec` ttl clamp core applies
+/// (IF §8.3, `1..=86_400`).
+pub(crate) const MAX_REPLAY_TTL_S: u64 = 86_400;
 
 /// The settings position that holds the signing secret (`D_SECRET_PATH`, JSON Pointer).
 const SECRET_PATH: &str = "/signing_secret";
@@ -317,7 +335,25 @@ pub(crate) fn digest_replay_key(ts: u64, digest: &[u8]) -> ReplayKey {
     key
 }
 
-/// A replay claim a verified Standard Webhooks attempt asks the kernel for.
+/// The replay claim of a verified `twilio` request: `twilio-sha256/<lower-case hex of the SHA-256 of
+/// the signed message under the configured origin>` (78 bytes), held for [`MAX_REPLAY_TTL_S`]. A
+/// Twilio signature carries no nonce or timestamp, so the signed request itself is what is claimed
+/// once: a byte-identical copy inside the window is refused by the kernel. The key holds a digest of
+/// the message, never the signature, so the claim store holds nothing that verifies.
+fn twilio_replay(digest: &[u8]) -> Replay {
+    let mut key = ReplayKey {
+        bytes: [0; MAX_REPLAY_KEY],
+        len: 0,
+    };
+    let _ = key.push(b"twilio-sha256/");
+    let _ = key.push_hex(digest);
+    Replay {
+        key,
+        ttl_s: MAX_REPLAY_TTL_S,
+    }
+}
+
+/// A replay claim a verified attempt asks the kernel for.
 struct Replay {
     key: ReplayKey,
     /// How long, in seconds, a replay of this attempt must be refused.
@@ -346,9 +382,9 @@ pub(crate) struct WebhookSignature {
 }
 
 impl WebhookSignature {
-    /// Judge one request: `Ok` identifies the sender, a Standard Webhooks attempt with its replay
-    /// claim.
-    fn judge(&self, h: &Host, req: &AuthReq<'_>) -> Result<Option<Replay>, Refused> {
+    /// Judge one request: `Ok` identifies the sender, always with the replay claim of what was
+    /// verified (no signature is admitted without one).
+    fn judge(&self, h: &Host, req: &AuthReq<'_>) -> Result<Replay, Refused> {
         // The first line named `name` (ASCII case-insensitive), as presented.
         let line = |name: &str| {
             req.headers
@@ -357,10 +393,19 @@ impl WebhookSignature {
                 .find(|line| line.name.get().eq_ignore_ascii_case(name))
                 .map(|line| line.value.get())
         };
+        // The bound this image states is the bound it holds to: a body longer than its signature is
+        // said to cover is never verified, whatever its signature. Judged only for a request that
+        // is this variant's (its header is present), so another instance's request stays NOT_MINE.
+        let over_bound =
+            !u64::try_from(req.body.get().len()).is_ok_and(|len| len <= MAX_SIGNED_BODY);
         match self.variant {
             Variant::Twilio => {
                 let presented = line(TWILIO_SIGNATURE_HEADER).ok_or(Refused::NotMine)?;
-                self.twilio(h, req, presented).map(|()| None)
+                if over_bound {
+                    return Err(Refused::Reject("body-over-bound"));
+                }
+                let signed = self.twilio(h, req, presented)?;
+                Ok(twilio_replay(signed.as_slice()))
             }
             Variant::StandardWebhooks => match (
                 line(WEBHOOK_ID_HEADER),
@@ -368,6 +413,9 @@ impl WebhookSignature {
                 line(WEBHOOK_SIGNATURE_HEADER),
             ) {
                 (None, None, None) => Err(Refused::NotMine),
+                (Some(_), Some(_), Some(_)) if over_bound => {
+                    Err(Refused::Reject("body-over-bound"))
+                }
                 (Some(id), Some(timestamp), Some(signatures)) => {
                     let message = signature::Message {
                         id,
@@ -375,7 +423,7 @@ impl WebhookSignature {
                         body: req.body.get(),
                         signatures,
                     };
-                    self.standard_webhooks(h, &message, req.now_s).map(Some)
+                    self.standard_webhooks(h, &message, req.now_s)
                 }
                 _ => Err(Refused::Reject("partial-headers")),
             },
@@ -402,7 +450,7 @@ impl WebhookSignature {
             .saturating_add(tolerance)
             .saturating_sub(now)
             .saturating_add(1)
-            .clamp(1, 86_400);
+            .clamp(1, MAX_REPLAY_TTL_S);
         let key = match replay_key(ts, message.id) {
             Some(key) => key,
             None => digest_replay_key(ts, h.digest(Hash::Sha256, message.id)?.as_slice()),
@@ -412,8 +460,9 @@ impl WebhookSignature {
 
     /// Twilio: a GET or HEAD signs the URL; a POST whose URL carries `bodySHA256` signs the URL and binds
     /// the body by that digest; any other POST signs the URL plus its form parameters, at most
-    /// [`signature::MAX_FORM_PAIRS`] of them.
-    fn twilio(&self, h: &Host, req: &AuthReq<'_>, presented: &[u8]) -> Result<(), Refused> {
+    /// [`signature::MAX_FORM_PAIRS`] of them. A match answers the SHA-256 of the signed message under
+    /// the configured origin ([`signature::twilio_verify`]), which the replay claim keys on.
+    fn twilio(&self, h: &Host, req: &AuthReq<'_>, presented: &[u8]) -> Result<Digest, Refused> {
         let (method, body) = (req.method.get(), req.body.get());
         let query = req.query.get().as_bytes();
         let url = signature::Url {
@@ -521,14 +570,26 @@ impl Open for WebhookSignature {
             .schema(SETTINGS_SCHEMA)
             .secret_path(SECRET_PATH)
             .item_text(auth::tag::D_CRED_HEADER, TWILIO_SIGNATURE_HEADER)
-            .item_text(auth::tag::D_CRED_HEADER, WEBHOOK_SIGNATURE_HEADER);
+            .item_text(auth::tag::D_CRED_HEADER, WEBHOOK_SIGNATURE_HEADER)
+            // Both names until E01 phase 2 (the cohort engine reads only D_CRED_HEADER): each signature
+            // header carries the credential itself, raw (no scheme word, no proof flag).
+            .item_pod_nested(auth::tag::D_CARRIER, &HEADER_CARRIER, |carrier| {
+                carrier.put_text(auth::tag::DC_FIELD, TWILIO_SIGNATURE_HEADER)
+            })
+            .item_pod_nested(auth::tag::D_CARRIER, &HEADER_CARRIER, |carrier| {
+                carrier.put_text(auth::tag::DC_FIELD, WEBHOOK_SIGNATURE_HEADER)
+            })
+            // The body-coverage statement (a Pod `U64Rec`: one u64): the most body bytes a
+            // signature covers.
+            .item(auth::tag::D_BODY_MAX, &MAX_SIGNED_BODY.to_ne_bytes());
     }
 }
 
 impl Auth for WebhookSignature {
     /// Pure compute over the request: the signature of this instance's variant, or `NOT_MINE` when its
-    /// header is absent. A Standard Webhooks identity carries its replay claim and strips its own two
-    /// other lines; core never verdict-caches an `FB_NEEDS_BODY` instance, and the answer says so.
+    /// header is absent. Every identity carries its replay claim; a Standard Webhooks identity also
+    /// strips its own two other lines. Core never verdict-caches an `FB_NEEDS_BODY` instance, and the
+    /// answer says so.
     fn verify(&self, h: &Host, req: &AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
         let replay = match self.judge(h, req) {
             Ok(replay) => replay,
@@ -540,17 +601,15 @@ impl Auth for WebhookSignature {
             Err(Refused::Crypto(e)) => return Err(e.into()),
         };
         out.put_text(tag::ID_SUBJECT, &self.subject)?;
-        if replay.is_some() {
+        if self.variant == Variant::StandardWebhooks {
             out.put_text(auth::tag::STRIP, WEBHOOK_ID_HEADER)?;
             out.put_text(auth::tag::STRIP, WEBHOOK_TIMESTAMP_HEADER)?;
         }
         out.put_fact(auth::F_CACHE_S, 0)?;
-        if let Some(replay) = replay {
-            let claim = auth::ReplayRec {
-                ttl_s: replay.ttl_s,
-            };
-            out.put_pod_tail(auth::tag::REPLAY, &claim, replay.key.as_bytes())?;
-        }
+        let claim = auth::ReplayRec {
+            ttl_s: replay.ttl_s,
+        };
+        out.put_pod_tail(auth::tag::REPLAY, &claim, replay.key.as_bytes())?;
         Ok(())
     }
 }
