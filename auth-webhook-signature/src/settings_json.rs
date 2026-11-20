@@ -33,11 +33,11 @@ const TOLERANCE_RANGE: &str = "settings.tolerance_secs: out of range, a count of
 const VARIANT_REQUIRED: &str = "settings.variant: required, `twilio` or `standard-webhooks`";
 const VARIANT_UNKNOWN: &str = "settings.variant: must be `twilio` or `standard-webhooks`";
 const SECRET_REQUIRED: &str = "settings.signing_secret: required";
-/// The refusal of a signing secret that is neither a reference nor a 1.x literal, with the remedy:
-/// the `env` and `file` shorthands are the ones busbar-secret-env and busbar-secret-file declare
-/// (DES-WEBHOOK-SIG-5 r3 §3).
+/// The refusal of a signing secret that is neither a reference nor a 1.x literal, with the remedy
+/// in the secret kind's own terms (DES-WEBHOOK-SIG-5 r3 §3): no secret plugin is named.
 const NOT_A_REFERENCE: &str =
-    "settings.signing_secret: must be a secret reference such as {env: NAME} or {file: PATH}";
+    "settings.signing_secret: must be a secret reference ({<secret source>: ...}, \
+     bound by core to {\"$secret\": n})";
 
 /// The settings document as its members state it; the cross-field rules are the caller's.
 ///

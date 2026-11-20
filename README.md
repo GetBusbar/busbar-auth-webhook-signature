@@ -42,11 +42,24 @@ Variants:
 * `standard-webhooks`: the Standard Webhooks specification, HMAC-SHA256 over `id.timestamp.body`, in
   `webhook-id`, `webhook-timestamp` and `webhook-signature`.
 
+### Retries and replay
+
+Twilio's default retry setting (retry on connection failures and timeouts only) never collides with
+the replay key, because a request that never reached Busbar was never accepted.
+
+If the Twilio retry setting is changed to retry on `rt`, `4xx`, `5xx` or all, a resend of a request
+Busbar already accepted is refused as a replay. When the retry setting includes `4xx`, Twilio retries
+that refusal up to its limit of at most 5 retries. Leave the default, or expect those refusals in the log.
+
+A Twilio signature covers no timestamp, so after the 24 hour window (86400 seconds, the plugin's
+replay TTL) a captured request verifies again. The window is the bound. Bind the route to its auth
+instance and its budget as well.
+
 ### Secret
 
 The signing secret (for `twilio` the account auth token, for `standard-webhooks` the base64 `whsec_`
 secret) is the settings' `signing_secret`, a secret reference core resolves for the plugin
-(`D_SECRET_PATH`), such as `{env: NAME}` or `{file: PATH}`. Older settings that hold the secret
+(`D_SECRET_PATH`): `{<secret source>: ...}`, any source an admitted secret plugin declares. Older settings that hold the secret
 itself there (a literal string) are migrated, not refused: on the boot that finds them the plugin
 opens on the literal and hands the settings back to core, which moves the secret to a secret file
 and writes the reference in its place. Surrounding ASCII whitespace is trimmed first (then `whsec_`
@@ -84,12 +97,20 @@ window, so a byte-identical replay of an admitted request is refused, and after 
 stale anyway. The key is not the webhook-id alone: per the Standard Webhooks spec a sender's retry
 keeps the webhook-id but carries a new `webhook-timestamp` and a new signature, so a legitimate
 retry inside the tolerance window is a new attempt and is accepted. A receiver that must process
-each event once deduplicates on the webhook-id itself, as the spec's idempotency guidance says. A
-`twilio` identity carries none: its signature has no nonce or timestamp to key on.
+each event once deduplicates on the webhook-id itself, as the spec's idempotency guidance says.
+
+A verified `twilio` identity carries a replay key naming the signed request itself:
+`twilio-sha256/<lower-case hex SHA-256 of the signed message>` (the URL under the configured
+`origin`, then the sorted parameters, exactly what Twilio signs; one key whichever default-port
+spelling it was signed with). A Twilio signature has no nonce or timestamp, so its TTL is the
+longest claim the kernel holds, 86400 seconds: a byte-identical copy of an admitted request inside
+that day is refused. Give each signed URL something per call or per event (a Media Stream's
+`/twilio/{call_id}` path, a `CallSid` or status parameter in the body) so that two legitimate
+requests are never byte-identical. The key holds a digest, never the signature.
 
 The kernel stores each claim under the configured provider name (the `identity-providers:` key,
 `<provider>/<key>`), so two differently configured instances never share a claim; one provider
-named in both the data-plane and admin chains, or on several nodes sharing one store, is one sender
+named in both the request and admin auth chains, or on several nodes sharing one store, is one sender
 and one secret and shares its claims on purpose.
 
 ## Build

@@ -107,3 +107,26 @@ fn a_key_over_the_claim_bound_is_the_digest_form() {
     let raw = vec![0xff_u8; (MAX_REPLAY_KEY - "standard-webhooks-raw/".len() - 10 - 1) / 2 + 1];
     assert!(replay_key(T0, &raw).is_none());
 }
+
+/// A verified `twilio` request is bound to a replay claim, never admitted without one (the kernel
+/// refuses a signature its verifier binds to no claim). Its signature carries no nonce or timestamp,
+/// so the claim names the signed request itself: the SHA-256 of the message Twilio signs (the URL
+/// under the configured origin, then the sorted parameters), held for the longest claim the kernel
+/// keeps. Distinct signed requests never share a key, and no `twilio` key is a Standard Webhooks one.
+#[test]
+fn a_verified_twilio_request_is_bound_to_a_replay_claim() {
+    let digest = [0xab_u8; 32];
+    let replay = twilio_replay(&digest);
+    assert_eq!(
+        replay.key.as_bytes(),
+        format!("twilio-sha256/{}", "ab".repeat(32)).as_bytes()
+    );
+    assert!(replay.key.as_bytes().len() <= MAX_REPLAY_KEY);
+    assert_eq!(replay.ttl_s, MAX_REPLAY_TTL_S);
+    assert_eq!(MAX_REPLAY_TTL_S, 86_400);
+    assert_ne!(
+        twilio_replay(&[0xcd_u8; 32]).key.as_bytes(),
+        replay.key.as_bytes()
+    );
+    assert!(!replay.key.as_bytes().starts_with(b"standard-webhooks"));
+}
