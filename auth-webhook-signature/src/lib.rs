@@ -106,6 +106,9 @@ pub(crate) const DEFAULT_TOLERANCE_SECS: u64 = 300;
 /// one near it.
 pub(crate) const MAX_SIGNED_BODY: u64 = 1_048_576;
 
+/// The most idle verification buffer sets a verifier keeps: past it, a set is dropped when its call ends.
+const MAX_SPARE: usize = 64;
+
 /// The most bytes a replay claim key may have (IF §8.3 `ReplayRec`).
 pub(crate) const MAX_REPLAY_KEY: usize = 256;
 
@@ -379,6 +382,8 @@ pub(crate) struct WebhookSignature {
     /// The settings `open` was given, when they held a literal secret: answered once by `settled`
     /// (which takes them, so they are wiped as soon as core has them), never read otherwise.
     older: Mutex<Option<SecureVec>>,
+    /// `twilio` only: the verification buffers not in use ([`signature::Scratch`]), lent one per call.
+    spare: Mutex<Vec<signature::Scratch>>,
 }
 
 impl WebhookSignature {
@@ -484,7 +489,28 @@ impl WebhookSignature {
             Some(body)
         };
         let alt_origin = self.alt_origin.as_deref().map(str::as_bytes);
-        signature::twilio_verify(h, &self.key, &url, alt_origin, form, presented)
+        let mut scratch = self
+            .spare
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_default();
+        let verified = signature::twilio_verify(
+            h,
+            &self.key,
+            &url,
+            alt_origin,
+            form,
+            presented,
+            &mut scratch,
+        );
+        if scratch.keepable() {
+            let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+            if spare.len() < MAX_SPARE {
+                spare.push(scratch);
+            }
+        }
+        verified
     }
 
     /// Refusal context uses only the public configured identity, escaped as text, and the static
@@ -537,6 +563,7 @@ impl Open for WebhookSignature {
                 .unwrap_or_else(|| settings.variant.default_subject()),
             key,
             older: Mutex::new(older),
+            spare: Mutex::new(Vec::new()),
         })
     }
 
