@@ -94,6 +94,27 @@ impl Drop for Tag {
 /// before anything is allocated for it.
 pub(crate) const MAX_FORM_PAIRS: usize = 1024;
 
+/// The buffers one `twilio` verification builds in: the signed message, the decoded form bytes and the
+/// parameters' spans in them. A verifier keeps a few and lends one per call, cleared on use, so a
+/// request allocates none of them (a body is bounded by `MAX_SIGNED_BODY`, a parameter count by
+/// [`MAX_FORM_PAIRS`]).
+#[derive(Default)]
+pub(crate) struct Scratch {
+    message: Vec<u8>,
+    decoded: Vec<u8>,
+    spans: Vec<Span>,
+}
+
+impl Scratch {
+    /// The most buffer capacity (bytes) worth keeping between calls: a larger one is dropped.
+    pub(crate) const KEEP: usize = 64 * 1024;
+
+    /// Whether this scratch is small enough to keep for the next call.
+    pub(crate) fn keepable(&self) -> bool {
+        self.message.capacity().max(self.decoded.capacity()) <= Self::KEEP
+    }
+}
+
 /// One decoded form parameter: where its name starts in the decoded bytes, and the lengths of its
 /// name and value.
 #[derive(Clone, Copy)]
@@ -151,9 +172,9 @@ fn form_decode(piece: &[u8], out: &mut Vec<u8>) -> bool {
 
 /// The `twilio` signed message of `url` and, for a form POST, its `form` body, after `room` bytes
 /// left for the origin: the path, `?query` when the request had one, then each distinct parameter's
-/// decoded name and value, sorted by name then value (a repeated identical pair once). The message
-/// is allocated once at its bound (a decoded parameter is never longer than it was sent), and a form
-/// body is decoded once.
+/// decoded name and value, sorted by name then value (a repeated identical pair once). The message is
+/// built in `scratch.message` (a decoded parameter is never longer than it was sent), and a form body
+/// is decoded once into `scratch`.
 ///
 /// # Errors
 /// The form body's reason word: more than [`MAX_FORM_PAIRS`] non-empty pairs, or not text
@@ -162,7 +183,8 @@ fn twilio_message(
     room: usize,
     url: &Url<'_>,
     form: Option<&[u8]>,
-) -> Result<Vec<u8>, &'static str> {
+    scratch: &mut Scratch,
+) -> Result<(), &'static str> {
     let body = form.unwrap_or_default();
     let pieces = || body.split(|b| *b == b'&').filter(|piece| !piece.is_empty());
     let count = pieces().take(MAX_FORM_PAIRS + 1).count();
@@ -170,26 +192,32 @@ fn twilio_message(
         return Err("too-many-form-pairs");
     }
     let query = url.query.map_or(0, |query| query.len() + 1);
-    let mut message = Vec::with_capacity(room + url.path.len() + query + body.len());
+    let Scratch {
+        message,
+        decoded,
+        spans,
+    } = scratch;
+    message.clear();
+    decoded.clear();
+    spans.clear();
+    message.reserve(room + url.path.len() + query + body.len());
     message.resize(room, 0);
     message.extend_from_slice(url.path);
     if let Some(query) = url.query {
         message.push(b'?');
         message.extend_from_slice(query);
     }
-    let mut decoded: Vec<u8> = Vec::with_capacity(body.len());
-    let mut spans: Vec<Span> = Vec::with_capacity(count);
     for piece in pieces() {
         let (name, value) = match piece.iter().position(|b| *b == b'=') {
             Some(at) => (&piece[..at], &piece[at + 1..]),
             None => (piece, &piece[piece.len()..]),
         };
         let at = decoded.len();
-        if !form_decode(name, &mut decoded) {
+        if !form_decode(name, decoded) {
             return Err("bad-form-body");
         }
         let name = decoded.len() - at;
-        if !form_decode(value, &mut decoded) {
+        if !form_decode(value, decoded) {
             return Err("bad-form-body");
         }
         let span = Span {
@@ -197,17 +225,17 @@ fn twilio_message(
             name,
             value: decoded.len() - at - name,
         };
-        match spans.binary_search_by(|have| param(&decoded, *have).cmp(&param(&decoded, span))) {
+        match spans.binary_search_by(|have| param(decoded, *have).cmp(&param(decoded, span))) {
             Ok(_) => decoded.truncate(at),
             Err(place) => spans.insert(place, span),
         }
     }
-    for span in &spans {
-        let (name, value) = param(&decoded, *span);
+    for span in &*spans {
+        let (name, value) = param(decoded, *span);
         message.extend_from_slice(name);
         message.extend_from_slice(value);
     }
-    Ok(message)
+    Ok(())
 }
 
 /// `message` (a [`twilio_message`] built with `room`) under `origin`: the origin is written so that
@@ -236,25 +264,27 @@ pub(crate) fn twilio_verify(
     alternate_origin: Option<&[u8]>,
     form: Option<&[u8]>,
     presented: &[u8],
+    scratch: &mut Scratch,
 ) -> Result<Digest, Refused> {
     const MISMATCH: Refused = Refused::Reject("twilio-mismatch");
     let room = url
         .origin
         .len()
         .max(alternate_origin.map_or(0, <[u8]>::len));
-    let mut message = twilio_message(room, url, form).map_err(Refused::Reject)?;
+    twilio_message(room, url, form, scratch).map_err(Refused::Reject)?;
+    let message = &mut scratch.message;
     let Some(tag) = Tag::decode(presented.trim_ascii()) else {
         return Err(MISMATCH);
     };
     let mut matched = false;
     for origin in [Some(url.origin), alternate_origin].into_iter().flatten() {
-        let signed = under(&mut message, room, origin);
+        let signed = under(message, room, origin);
         matched |= h.hmac(Hash::Sha1, key, signed)?.ct_eq(tag.bytes());
     }
     if !matched {
         return Err(MISMATCH);
     }
-    let signed = under(&mut message, room, url.origin);
+    let signed = under(message, room, url.origin);
     Ok(h.digest(Hash::Sha256, signed)?)
 }
 
