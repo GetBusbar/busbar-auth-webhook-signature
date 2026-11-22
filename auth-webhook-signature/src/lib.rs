@@ -177,7 +177,9 @@ pub(crate) struct Settings {
     /// `<Stream url>`, e.g. `wss://edge.example.com`). The signed URL is this, then the received
     /// path and query, byte for byte. A signature over the same URL with the scheme's default port
     /// added or removed (`:443` for `https`/`wss`, `:80` for `http`/`ws`) also verifies, as Twilio's
-    /// reference validators accept. Configuration rather than read off the request, because the
+    /// reference validators accept; no other spelling does (a trailing `/` added to or removed from
+    /// the path is another URL: Twilio signs the exact URL it requests, and its validators toggle
+    /// only the port). Configuration rather than read off the request, because the
     /// sender signs the URL it was given, not whatever authority a front proxy forwards.
     pub origin: Option<String>,
     /// `standard-webhooks` only: the allowed distance, in seconds, between `webhook-timestamp` and

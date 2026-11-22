@@ -298,6 +298,73 @@ fn a_configured_default_port_may_be_left_out_of_the_signed_url() {
     suites::auth(&PLUGIN, WITH_PORT, needs_with(TOKEN.as_bytes()), &cases);
 }
 
+/// The path is signed as received, byte for byte: a trailing `/` added or removed is another URL,
+/// refused under either port spelling, and a root request is not the bare origin. Twilio signs the
+/// exact URL it requests ("use the exact URL from Twilio ... If you decode or re-encode the URL,
+/// signature validation fails", its webhook-security docs), and its official validators (Node,
+/// Python, Java, Go, Ruby, C#) try only the default port added and removed, never a slash toggled.
+#[test]
+fn a_trailing_slash_is_signed_as_received_and_never_toggled() {
+    const SLASHED: &str = "/twilio/inbound/";
+    fn l(sig: &str) -> [Pair<'_>; 1] {
+        [line("x-twilio-signature", sig)]
+    }
+    let sign = |url: &str| twilio_sign(TOKEN, url, &[]);
+    let exact = sign(SIGNED_URL);
+    let exact_slashed = sign("wss://edge.example.com/twilio/inbound/?tenant=acme");
+    let exact_root = sign("wss://edge.example.com/?tenant=acme");
+    let slash_added_port = sign("wss://edge.example.com:443/twilio/inbound/?tenant=acme");
+    let slash_removed_port = sign("wss://edge.example.com:443/twilio/inbound?tenant=acme");
+    let root_bare = sign("wss://edge.example.com?tenant=acme");
+    let root_bare_port = sign("wss://edge.example.com:443?tenant=acme");
+    let (l_exact, l_exact_slashed, l_exact_root) = (l(&exact), l(&exact_slashed), l(&exact_root));
+    let (l_added_port, l_removed_port) = (l(&slash_added_port), l(&slash_removed_port));
+    let (l_root_bare, l_root_bare_port) = (l(&root_bare), l(&root_bare_port));
+    let cases = [
+        // Each path verifies the signature over itself.
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_exact, b"", 0),
+            expect: Expect::Subject("webhook-signature:twilio"),
+        },
+        AuthCase {
+            req: request("GET", SLASHED, QUERY, &l_exact_slashed, b"", 0),
+            expect: Expect::Subject("webhook-signature:twilio"),
+        },
+        AuthCase {
+            req: request("GET", "/", QUERY, &l_exact_root, b"", 0),
+            expect: Expect::Subject("webhook-signature:twilio"),
+        },
+        // A signature over the path with a trailing slash added is refused.
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_exact_slashed, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request("GET", PATH, QUERY, &l_added_port, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        // A signature over the path with its trailing slash removed is refused.
+        AuthCase {
+            req: request("GET", SLASHED, QUERY, &l_exact, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request("GET", SLASHED, QUERY, &l_removed_port, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        // A root request does not verify a signature over the bare origin.
+        AuthCase {
+            req: request("GET", "/", QUERY, &l_root_bare, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request("GET", "/", QUERY, &l_root_bare_port, b"", 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+    ];
+    suites::auth(&PLUGIN, TWILIO, needs_with(TOKEN.as_bytes()), &cases);
+}
+
 /// A rotated secret is a new `open` holding the new key alone: the new token's signature is accepted
 /// and the old one's refused at once (no window in which both verify).
 #[test]
