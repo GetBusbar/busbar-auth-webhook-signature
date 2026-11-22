@@ -306,6 +306,9 @@ fn a_configured_default_port_may_be_left_out_of_the_signed_url() {
 #[test]
 fn a_trailing_slash_is_signed_as_received_and_never_toggled() {
     const SLASHED: &str = "/twilio/inbound/";
+    fn l(sig: &str) -> [Pair<'_>; 1] {
+        [line("x-twilio-signature", sig)]
+    }
     let sign = |url: &str| twilio_sign(TOKEN, url, &[]);
     let exact = sign(SIGNED_URL);
     let exact_slashed = sign("wss://edge.example.com/twilio/inbound/?tenant=acme");
@@ -314,7 +317,6 @@ fn a_trailing_slash_is_signed_as_received_and_never_toggled() {
     let slash_removed_port = sign("wss://edge.example.com:443/twilio/inbound?tenant=acme");
     let root_bare = sign("wss://edge.example.com?tenant=acme");
     let root_bare_port = sign("wss://edge.example.com:443?tenant=acme");
-    let l = |sig: &str| [line("x-twilio-signature", sig)];
     let (l_exact, l_exact_slashed, l_exact_root) = (l(&exact), l(&exact_slashed), l(&exact_root));
     let (l_added_port, l_removed_port) = (l(&slash_added_port), l(&slash_removed_port));
     let (l_root_bare, l_root_bare_port) = (l(&root_bare), l(&root_bare_port));
