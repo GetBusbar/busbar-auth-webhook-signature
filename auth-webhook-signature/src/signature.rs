@@ -367,6 +367,10 @@ impl Message<'_> {
         if now.abs_diff(ts) > tolerance_secs {
             return Err(Refused::Reject("stale"));
         }
+        // The first period delimits the raw identifier in the signed message.
+        if self.id.is_empty() || self.id.contains(&b'.') {
+            return Err(Refused::Reject("bad-id"));
+        }
         Ok((timestamp, ts))
     }
 }
@@ -377,8 +381,8 @@ impl Message<'_> {
 /// `Ok` carries the timestamp, in seconds.
 ///
 /// # Errors
-/// The reason word (the timestamp is malformed or outside the tolerance, no `v1` entry matches), or
-/// the host's crypto failing.
+/// The reason word (invalid identifier, malformed timestamp, timestamp outside the tolerance, or no
+/// matching `v1` entry), or the host's crypto failing.
 pub(crate) fn standard_webhooks_verify(
     h: &Host,
     key: &[u8],
