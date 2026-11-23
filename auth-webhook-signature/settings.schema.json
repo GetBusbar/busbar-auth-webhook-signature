@@ -45,7 +45,7 @@
       ],
       "minimum": 0,
       "maximum": 18446744073709551615,
-      "description": "Standard Webhooks only; null/absent selects 300 seconds. Zero is accepted.",
+      "description": "Standard Webhooks only. Null or absent selects 300 seconds. Zero requires the timestamp to equal the receiver's current second. The plugin caps values above 43,199 seconds and logs a warning on open.",
       "x-busbar-integer-token": "unsigned"
     },
     "subject": {

@@ -116,6 +116,10 @@ pub(crate) const MAX_REPLAY_KEY: usize = 256;
 /// (IF §8.3, `1..=86_400`).
 pub(crate) const MAX_REPLAY_TTL_S: u64 = 86_400;
 
+/// A timestamp first accepted `tolerance` seconds in the future needs a claim of `2 * tolerance + 1`
+/// seconds to cover the entire inclusive window.
+const MAX_TOLERANCE_SECS: u64 = (MAX_REPLAY_TTL_S - 1) / 2;
+
 /// The settings position that holds the signing secret (`D_SECRET_PATH`, JSON Pointer).
 const SECRET_PATH: &str = "/signing_secret";
 /// [`SECRET_PATH`] as the JSON string `CORE_CFG(LIFT)` names it with.
@@ -183,7 +187,7 @@ pub(crate) struct Settings {
     /// sender signs the URL it was given, not whatever authority a front proxy forwards.
     pub origin: Option<String>,
     /// `standard-webhooks` only: the allowed distance, in seconds, between `webhook-timestamp` and
-    /// now, either direction. Default [`DEFAULT_TOLERANCE_SECS`].
+    /// now, either direction. Default [`DEFAULT_TOLERANCE_SECS`], capped at [`MAX_TOLERANCE_SECS`] on open.
     pub tolerance_secs: Option<u64>,
     /// The identity a verified request is attributed to. Default `webhook-signature:<variant>`.
     pub subject: Option<String>,
@@ -375,7 +379,7 @@ pub(crate) struct WebhookSignature {
     /// `twilio` only: the configured origin with its scheme's default port added (if absent) or
     /// removed (if present), the other URL form Twilio's reference validators accept.
     alt_origin: Option<String>,
-    /// `standard-webhooks`: the tolerance, the default when the settings state none.
+    /// The effective `standard-webhooks` tolerance used for verification and replay retention.
     tolerance_secs: u64,
     /// The identity's subject, the default when the settings state none.
     subject: String,
@@ -533,7 +537,7 @@ impl WebhookSignature {
 }
 
 impl Open for WebhookSignature {
-    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let (settings, older) = config.with(|bag| {
             Settings::parse(bag)
                 .map_err(config_refusal)
@@ -555,11 +559,21 @@ impl Open for WebhookSignature {
             }
         };
         let origin = settings.origin.unwrap_or_default();
+        let requested_tolerance = settings.tolerance_secs.unwrap_or(DEFAULT_TOLERANCE_SECS);
+        let tolerance_secs = requested_tolerance.min(MAX_TOLERANCE_SECS);
+        if requested_tolerance > tolerance_secs && h.log_enabled(level::WARN) {
+            h.log(
+                level::WARN,
+                &format!(
+                    "webhook-signature: capping settings.tolerance_secs from {requested_tolerance} to {tolerance_secs} seconds"
+                ),
+            );
+        }
         Ok(WebhookSignature {
             variant: settings.variant,
             alt_origin: config::parts(&origin).and_then(|origin| origin.default_port_toggled()),
             origin,
-            tolerance_secs: settings.tolerance_secs.unwrap_or(DEFAULT_TOLERANCE_SECS),
+            tolerance_secs,
             subject: settings
                 .subject
                 .unwrap_or_else(|| settings.variant.default_subject()),

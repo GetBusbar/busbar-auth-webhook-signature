@@ -24,12 +24,17 @@ Configured under the `webhook-signature` module name. Settings are one JSON obje
 |---|---|---|
 | `variant` | both, required | `twilio` or `standard-webhooks` |
 | `origin` | `twilio`, required | the scheme and authority the sender requested, exactly as configured at the sender (e.g. `wss://edge.example.com`); no path, query or fragment. The signed URL is this plus the received path and query. A signature over the same URL with the scheme's default port added or removed (`:443` for `https`/`wss`, `:80` for `http`/`ws`) also verifies. |
-| `tolerance_secs` | `standard-webhooks` | allowed distance between `webhook-timestamp` and now, either direction (default 300) |
+| `tolerance_secs` | `standard-webhooks` | allowed distance between `webhook-timestamp` and now in either direction, in seconds (default 300, effective maximum 43,199). Zero requires the timestamp to equal the receiver's current second. |
 | `subject` | both, optional | the identity a verified request is attributed to (default `webhook-signature:<variant>`) |
 | `signing_secret` | both, required | the shared signing secret, as a secret reference (see Secret) |
 
 The default subject is shared by instances of the same variant. Set an explicit, distinct subject
 when deliveries from different configured receivers must be attributed to different identities.
+
+Standard Webhooks instances configured above 43,199 seconds still open and log a warning with the
+requested and effective values. The lower effective tolerance means a delivery with more than
+43,199 seconds of timestamp skew is refused. This cap keeps the complete symmetric acceptance
+window, including both endpoints, within the kernel's 86,400-second replay claim limit.
 
 Variants:
 
@@ -98,6 +103,10 @@ stale anyway. The key is not the webhook-id alone: per the Standard Webhooks spe
 keeps the webhook-id but carries a new `webhook-timestamp` and a new signature, so a legitimate
 retry inside the tolerance window is a new attempt and is accepted. A receiver that must process
 each event once deduplicates on the webhook-id itself, as the spec's idempotency guidance says.
+
+This replay guarantee depends on a consistent effective tolerance across reloads and on all nodes
+sharing the provider's claims. Increasing the tolerance can extend acceptance beyond the expiry
+of claims created under the earlier, shorter window.
 
 A verified `twilio` identity carries a replay key naming the signed request itself:
 `twilio-sha256/<lower-case hex SHA-256 of the signed message>` (the URL under the configured
