@@ -357,14 +357,32 @@ pub(crate) struct Message<'a> {
     pub signatures: &'a [u8],
 }
 
+impl Message<'_> {
+    /// Validate the metadata and return the signed timestamp bytes and their value in seconds.
+    fn validate_metadata(&self, now: u64, tolerance_secs: u64) -> Result<(&[u8], u64), Refused> {
+        let timestamp = self.timestamp.trim_ascii();
+        let Some(ts) = parse_timestamp(timestamp) else {
+            return Err(Refused::Reject("bad-timestamp"));
+        };
+        if now.abs_diff(ts) > tolerance_secs {
+            return Err(Refused::Reject("stale"));
+        }
+        // The first period delimits the raw identifier in the signed message.
+        if self.id.is_empty() || self.id.contains(&b'.') {
+            return Err(Refused::Reject("bad-id"));
+        }
+        Ok((timestamp, ts))
+    }
+}
+
 /// Verify one Standard Webhooks message: only `v1` entries of its signature list are judged, `now` is
 /// the wall clock in seconds, `tolerance_secs` the allowed skew either way.
 ///
 /// `Ok` carries the timestamp, in seconds.
 ///
 /// # Errors
-/// The reason word (the timestamp is malformed or outside the tolerance, no `v1` entry matches), or
-/// the host's crypto failing.
+/// The reason word (invalid identifier, malformed timestamp, timestamp outside the tolerance, or no
+/// matching `v1` entry), or the host's crypto failing.
 pub(crate) fn standard_webhooks_verify(
     h: &Host,
     key: &[u8],
@@ -372,13 +390,7 @@ pub(crate) fn standard_webhooks_verify(
     now: u64,
     tolerance_secs: u64,
 ) -> Result<u64, Refused> {
-    let timestamp = message.timestamp.trim_ascii();
-    let Some(ts) = parse_timestamp(timestamp) else {
-        return Err(Refused::Reject("bad-timestamp"));
-    };
-    if now.abs_diff(ts) > tolerance_secs {
-        return Err(Refused::Reject("stale"));
-    }
+    let (timestamp, ts) = message.validate_metadata(now, tolerance_secs)?;
     let signed = standard_parts(message.id, timestamp, message.body);
     let expected = h.hmac_parts(Hash::Sha256, key, &signed)?;
     let matched = message

@@ -40,7 +40,8 @@ Variants:
   allocated for it, and any other body is decoded once, so an unauthenticated body costs about two
   copies of itself to judge, released when the call returns.
 * `standard-webhooks`: the Standard Webhooks specification, HMAC-SHA256 over `id.timestamp.body`, in
-  `webhook-id`, `webhook-timestamp` and `webhook-signature`.
+  `webhook-id`, `webhook-timestamp` and `webhook-signature`. Senders must use nonempty
+  `webhook-id` values without ASCII periods (`.`).
 
 ### Retries and replay
 
@@ -72,12 +73,12 @@ the instance that was serving in place. The secret is never logged or echoed.
 
 * none of the variant's headers present: `NOT_MINE` (not this plugin's credential; a chain whose only
   alternative is this one is then refused);
-* a signature that verifies (and, for `standard-webhooks`, a timestamp inside the tolerance): identity
-  (the `subject`);
+* a signature that verifies yields the configured identity (`subject`). Standard Webhooks also
+  requires an ID that follows the grammar above and a timestamp inside the tolerance.
 * anything else, including a partial header set, or a request whose signature covers a body (every
   `standard-webhooks` delivery, every `twilio` request other than GET or HEAD) that the host did not
   lend: reject. The client sees one opaque reject. The reject names a short `reason` word (`stale`,
-  `bad-timestamp`, `bad-signature`, `partial-headers`, `twilio-mismatch`,
+  `bad-id`, `bad-timestamp`, `bad-signature`, `partial-headers`, `twilio-mismatch`,
   `body-digest-mismatch`, `bad-form-body`, `too-many-form-pairs`, `get-with-body`), which the host
   writes to the operator's logs; when the host logs at info the plugin log also records it with
   `module = "webhook-signature"`, the variant and the escaped configured subject. Neither ever
