@@ -82,6 +82,10 @@ mod settings_tests;
 #[path = "tests/replay_key_tests.rs"]
 mod replay_key_tests;
 
+#[cfg(test)]
+#[path = "tests/refusal_tests.rs"]
+mod refusal_tests;
+
 /// The header a `twilio` signature is presented in (matched ASCII case-insensitively).
 const TWILIO_SIGNATURE_HEADER: &str = "x-twilio-signature";
 /// The Standard Webhooks message id header.
@@ -612,21 +616,28 @@ impl Open for WebhookSignature {
     }
 }
 
+impl From<Refused> for Fail {
+    fn from(refusal: Refused) -> Self {
+        match refusal {
+            Refused::NotMine => Fail::refused(auth::NOT_MINE),
+            Refused::Reject(reason) => Fail::refused_because(auth::BAD_CREDENTIAL, reason),
+            Refused::Crypto(error) => error.into(),
+        }
+    }
+}
+
 impl Auth for WebhookSignature {
     /// Pure compute over the request: the signature of this instance's variant, or `NOT_MINE` when its
     /// header is absent. Every identity carries its replay claim; a Standard Webhooks identity also
     /// strips its own two other lines. Core never verdict-caches an `FB_NEEDS_BODY` instance, and the
     /// answer says so.
     fn verify(&self, h: &Host, req: &AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
-        let replay = match self.judge(h, req) {
-            Ok(replay) => replay,
-            Err(Refused::NotMine) => return Err(Fail::refused(auth::NOT_MINE)),
-            Err(Refused::Reject(reason)) => {
+        let replay = self.judge(h, req).map_err(|refusal| {
+            if let Refused::Reject(reason) = refusal {
                 self.log_reject(h, reason);
-                return Err(Fail::refused(auth::BAD_CREDENTIAL));
             }
-            Err(Refused::Crypto(e)) => return Err(e.into()),
-        };
+            Fail::from(refusal)
+        })?;
         out.put_text(tag::ID_SUBJECT, &self.subject)?;
         if self.variant == Variant::StandardWebhooks {
             out.put_text(auth::tag::STRIP, WEBHOOK_ID_HEADER)?;
