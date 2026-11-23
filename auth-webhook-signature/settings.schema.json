@@ -26,7 +26,8 @@
         "$secret": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 65535
+          "maximum": 65535,
+          "x-busbar-integer-token": "unsigned"
         }
       },
       "additionalProperties": false
