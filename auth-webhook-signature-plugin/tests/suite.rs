@@ -667,6 +667,32 @@ fn the_secret_prefix_and_the_configured_tolerance() {
     suites::auth(&PLUGIN, ZERO, needs_with(SW_SECRET), &cases);
 }
 
+#[test]
+fn standard_webhooks_caps_the_configured_tolerance() {
+    const SETTINGS: &[u8] = br#"{"variant":"standard-webhooks","tolerance_secs":43200,"signing_secret":{"env":"WEBHOOK_SECRET"}}"#;
+    let headers = [
+        line("webhook-id", SW_ID),
+        line("webhook-timestamp", SW_TS),
+        line("webhook-signature", SW_SIG),
+    ];
+    let cases = [AuthCase {
+        req: request(
+            "POST",
+            "/v1/webhooks/inbound",
+            "",
+            &headers,
+            SW_BODY,
+            SW_NOW,
+        ),
+        expect: Expect::SubjectReplay {
+            subject: "webhook-signature:standard-webhooks",
+            key: b"standard-webhooks/1614265330/msg_p5jXN8AQM9LWM0D4loKWxJek",
+            ttl_s: 43_200,
+        },
+    }];
+    suites::auth(&PLUGIN, SETTINGS, needs_with(SW_SECRET), &cases);
+}
+
 // ---- the body bound the image states (D_BODY_MAX) ----
 
 /// The most body bytes the image says its signature covers: its describe's `D_BODY_MAX`. Core reads
