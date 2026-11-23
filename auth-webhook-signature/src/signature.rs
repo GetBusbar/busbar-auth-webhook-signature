@@ -7,8 +7,8 @@
 //! `Digest::ct_eq`. The Standard Webhooks message is handed to the host as parts (`HostExt::hmac_parts`,
 //! core 3.0), so the body is MACed where it lies and never copied. The Twilio message is not a
 //! concatenation of request bytes (its parameters are decoded, sorted and deduplicated), so it is built
-//! once, in buffers allocated at their bound and released when the call returns. They only ever hold
-//! request data (never the key), and nothing outlives the call.
+//! once in scratch buffers that hold request data. Each verifier instance can retain up to 64
+//! bounded sets of these buffers for reuse.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -95,9 +95,9 @@ impl Drop for Tag {
 pub(crate) const MAX_FORM_PAIRS: usize = 1024;
 
 /// The buffers one `twilio` verification builds in: the signed message, the decoded form bytes and the
-/// parameters' spans in them. A verifier keeps a few and lends one per call, cleared on use, so a
-/// request allocates none of them (a body is bounded by `MAX_SIGNED_BODY`, a parameter count by
-/// [`MAX_FORM_PAIRS`]).
+/// parameters' spans in them. A verifier reuses a set when one is available. Before building the
+/// message it resets the buffer lengths, and the buffers can grow as needed. The body is bounded by
+/// `MAX_SIGNED_BODY` and the parameter count by [`MAX_FORM_PAIRS`].
 #[derive(Default)]
 pub(crate) struct Scratch {
     message: Vec<u8>,
@@ -106,7 +106,7 @@ pub(crate) struct Scratch {
 }
 
 impl Scratch {
-    /// The most buffer capacity (bytes) worth keeping between calls: a larger one is dropped.
+    /// The largest capacity in bytes retained between calls for each of `message` and `decoded`.
     pub(crate) const KEEP: usize = 64 * 1024;
 
     /// Whether this scratch is small enough to keep for the next call.

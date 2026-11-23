@@ -180,15 +180,16 @@ pub(crate) enum Secret {
 pub(crate) struct Settings {
     /// The sender's algorithm.
     pub variant: Variant,
-    /// `twilio` only, and required there: the scheme and authority the SENDER requested — exactly
-    /// as configured at the sender (for a Twilio Media Stream, the scheme and host of the
-    /// `<Stream url>`, e.g. `wss://edge.example.com`). The signed URL is this, then the received
-    /// path and query, byte for byte. A signature over the same URL with the scheme's default port
-    /// added or removed (`:443` for `https`/`wss`, `:80` for `http`/`ws`) also verifies, as Twilio's
-    /// reference validators accept; no other spelling does (a trailing `/` added to or removed from
-    /// the path is another URL: Twilio signs the exact URL it requests, and its validators toggle
-    /// only the port). Configuration rather than read off the request, because the
-    /// sender signs the URL it was given, not whatever authority a front proxy forwards.
+    /// The scheme and authority Twilio signs. Required for `twilio`. For a Twilio Media Stream, use
+    /// the scheme and host of the `<Stream url>`, e.g. `wss://edge.example.com`. For HTTP and HTTPS
+    /// Voice and SMS callbacks, omit any username and password. Omit the explicit port for HTTPS
+    /// Voice, and retain any explicit port for SMS and HTTP Voice.
+    ///
+    /// The signed URL is this origin followed by the received path and query, byte for byte.
+    /// Verification also accepts the same URL with its default port added or removed
+    /// (`:443` for `https`/`wss`, `:80` for `http`/`ws`), as Twilio's reference validators do. A
+    /// trailing slash changes the signed path. Configure the origin explicitly so verification uses
+    /// Twilio's signing origin even when a front proxy forwards a different authority.
     pub origin: Option<String>,
     /// `standard-webhooks` only: the allowed distance, in seconds, between `webhook-timestamp` and
     /// now, either direction. Default [`DEFAULT_TOLERANCE_SECS`], capped at [`MAX_TOLERANCE_SECS`] on open.
