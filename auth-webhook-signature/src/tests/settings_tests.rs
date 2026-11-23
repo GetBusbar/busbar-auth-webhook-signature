@@ -176,7 +176,7 @@ fn tolerance_number_tokens_answer_by_their_form() {
 fn settings_refusals_follow_document_order() {
     let unknown = "settings: an unknown key is set; the keys are `variant`, `origin`, `tolerance_secs`, `subject` and `signing_secret`";
     let escaped = parse(
-        r#"{"variant":"twilio","origin":"wss://edge.example.com","signing_secret":{"$secret":1}}"#,
+        r#"{"variant":"twilio","origin":"wss://edge.example.com","signing\u005fsecret":{"$secret":1}}"#,
     )
     .expect("an escaped key is its decoded name");
     assert!(matches!(escaped.signing_secret, Secret::Bound(1)));
