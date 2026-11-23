@@ -18,6 +18,7 @@ use busbar_plugin_abi::auth::BAD_CREDENTIAL;
 use busbar_plugin_abi::fail::refused::R_CONFIG;
 use busbar_plugin_abi::records::core_cfg;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_test::suites::harness::Harness;
 use busbar_plugin_test::suites::{self, AuthCase, AuthIn, Expect, MigrateExpect};
 use busbar_plugin_test::FakeNeeds;
 use ring::{digest, hmac};
@@ -259,14 +260,11 @@ fn twilios_published_vector_verifies_as_a_signed_form_post() {
 #[test]
 fn a_configured_default_port_may_be_left_out_of_the_signed_url() {
     const WITH_PORT: &[u8] = br#"{"variant":"twilio","origin":"wss://edge.example.com:443","signing_secret":{"env":"TWILIO_AUTH_TOKEN"}}"#;
+    const URL_WITH_PORT: &str = "wss://edge.example.com:443/twilio/inbound?tenant=acme";
     const PARAMS: [(&str, &str); 2] = [("CallSid", "CA123"), ("To", "+18005551212")];
     const BODY: &[u8] = b"To=%2B18005551212&CallSid=CA123";
     let bare = twilio_sign(TOKEN, SIGNED_URL, &[]);
-    let with_port = twilio_sign(
-        TOKEN,
-        "wss://edge.example.com:443/twilio/inbound?tenant=acme",
-        &[],
-    );
+    let with_port = twilio_sign(TOKEN, URL_WITH_PORT, &[]);
     let other_port = twilio_sign(
         TOKEN,
         "wss://edge.example.com:80/twilio/inbound?tenant=acme",
@@ -277,14 +275,20 @@ fn a_configured_default_port_may_be_left_out_of_the_signed_url() {
     let l_with_port = [line("x-twilio-signature", &with_port)];
     let l_other_port = [line("x-twilio-signature", &other_port)];
     let l_bare_form = [line("x-twilio-signature", &bare_form)];
+    let replay_key = format!("twilio-sha256/{}", sha256_hex(URL_WITH_PORT.as_bytes()));
+    let expected_replay = || Expect::SubjectReplay {
+        subject: "webhook-signature:twilio",
+        key: replay_key.as_bytes(),
+        ttl_s: 86_400,
+    };
     let cases = [
         AuthCase {
             req: request("GET", PATH, QUERY, &l_bare, b"", 0),
-            expect: Expect::Subject("webhook-signature:twilio"),
+            expect: expected_replay(),
         },
         AuthCase {
             req: request("GET", PATH, QUERY, &l_with_port, b"", 0),
-            expect: Expect::Subject("webhook-signature:twilio"),
+            expect: expected_replay(),
         },
         AuthCase {
             req: request("POST", PATH, QUERY, &l_bare_form, BODY, 0),
@@ -450,12 +454,13 @@ fn standard_webhooks_deliveries_are_identified_or_refused() {
     // replay key). The replay claim is the kernel's, not the suite's (busbar 8c440e3c71, e1eff395b0: the
     // suite reports the raw one-call answer), so each is still run alone only to keep every case a first
     // delivery.
+    let replay_key = format!("standard-webhooks/{SW_TS}/{SW_ID}");
     let accepted = [
         AuthCase {
             req: request("POST", "/v1/webhooks/inbound", "", &all, SW_BODY, SW_NOW),
             expect: Expect::Subject(SENDER),
         },
-        // Within the five-minute tolerance, either direction.
+        // At either edge of the five-minute tolerance, keep the claim through the last accepted second.
         AuthCase {
             req: request(
                 "POST",
@@ -465,7 +470,11 @@ fn standard_webhooks_deliveries_are_identified_or_refused() {
                 SW_BODY,
                 SW_NOW + 300,
             ),
-            expect: Expect::Subject(SENDER),
+            expect: Expect::SubjectReplay {
+                subject: SENDER,
+                key: replay_key.as_bytes(),
+                ttl_s: 1,
+            },
         },
         AuthCase {
             req: request(
@@ -476,7 +485,11 @@ fn standard_webhooks_deliveries_are_identified_or_refused() {
                 SW_BODY,
                 SW_NOW - 300,
             ),
-            expect: Expect::Subject(SENDER),
+            expect: Expect::SubjectReplay {
+                subject: SENDER,
+                key: replay_key.as_bytes(),
+                ttl_s: 601,
+            },
         },
         // Any one v1 entry of the list may match; junk and other versions are skipped.
         AuthCase {
@@ -692,6 +705,14 @@ fn sw_sign(id: &str, timestamp: &str, body: &[u8]) -> String {
 /// sender is verified.
 #[test]
 fn a_body_over_the_stated_bound_is_refused_whatever_its_signature() {
+    {
+        let harness = Harness::admit(&PLUGIN, needs_with(SW_SECRET)).expect("admit the plugin");
+        let port = harness
+            .open_auth("body-bound", SW_SETTINGS)
+            .expect("open the auth port");
+        assert_eq!(port.body_max(), Some(STATED_BODY_MAX as u64));
+    }
+
     let at_bound = vec![b'a'; STATED_BODY_MAX];
     let over = vec![b'a'; STATED_BODY_MAX + 1];
     let (at_sig, over_sig) = (
