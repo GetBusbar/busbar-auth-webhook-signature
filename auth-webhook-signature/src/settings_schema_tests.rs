@@ -100,6 +100,8 @@ fn settings_schema_takes_the_signing_secret_as_a_reference() {
         (standard(None), false),
         (standard(Some(r#"{"$secret": 1}"#)), true),
         (standard(Some(r#"{"$secret": 65535}"#)), true),
+        (standard(Some(r#"{"$secret": 1.0}"#)), false),
+        (standard(Some(r#"{"$secret": 1e0}"#)), false),
         (standard(Some(r#"{"$secret": 0}"#)), false),
         (standard(Some(r#"{"$secret": 65536}"#)), false),
         (standard(Some(r#"{"$secret": "1"}"#)), false),
