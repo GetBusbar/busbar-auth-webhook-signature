@@ -612,21 +612,28 @@ impl Open for WebhookSignature {
     }
 }
 
+impl From<Refused> for Fail {
+    fn from(refusal: Refused) -> Self {
+        match refusal {
+            Refused::NotMine => Fail::refused(auth::NOT_MINE),
+            Refused::Reject(_) => Fail::refused(auth::BAD_CREDENTIAL),
+            Refused::Crypto(error) => error.into(),
+        }
+    }
+}
+
 impl Auth for WebhookSignature {
     /// Pure compute over the request: the signature of this instance's variant, or `NOT_MINE` when its
     /// header is absent. Every identity carries its replay claim; a Standard Webhooks identity also
     /// strips its own two other lines. Core never verdict-caches an `FB_NEEDS_BODY` instance, and the
     /// answer says so.
     fn verify(&self, h: &Host, req: &AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
-        let replay = match self.judge(h, req) {
-            Ok(replay) => replay,
-            Err(Refused::NotMine) => return Err(Fail::refused(auth::NOT_MINE)),
-            Err(Refused::Reject(reason)) => {
+        let replay = self.judge(h, req).map_err(|refusal| {
+            if let Refused::Reject(reason) = refusal {
                 self.log_reject(h, reason);
-                return Err(Fail::refused(auth::BAD_CREDENTIAL));
             }
-            Err(Refused::Crypto(e)) => return Err(e.into()),
-        };
+            Fail::from(refusal)
+        })?;
         out.put_text(tag::ID_SUBJECT, &self.subject)?;
         if self.variant == Variant::StandardWebhooks {
             out.put_text(auth::tag::STRIP, WEBHOOK_ID_HEADER)?;
