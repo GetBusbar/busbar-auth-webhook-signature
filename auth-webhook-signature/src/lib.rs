@@ -620,7 +620,7 @@ impl From<Refused> for Fail {
     fn from(refusal: Refused) -> Self {
         match refusal {
             Refused::NotMine => Fail::refused(auth::NOT_MINE),
-            Refused::Reject(_) => Fail::refused(auth::BAD_CREDENTIAL),
+            Refused::Reject(reason) => Fail::refused_because(auth::BAD_CREDENTIAL, reason),
             Refused::Crypto(error) => error.into(),
         }
     }
