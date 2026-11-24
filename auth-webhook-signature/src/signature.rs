@@ -16,7 +16,12 @@ use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::secure::SecureVec;
 
 /// Lower-case hex digits.
-pub(crate) const HEX: &[u8; 16] = b"0123456789abcdef";
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// One byte as two lower-case hex digits.
+pub(crate) fn hex_pair(byte: u8) -> [u8; 2] {
+    [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0xf)]]
+}
 
 /// Why a request is not identified.
 pub(crate) enum Refused {
@@ -107,7 +112,7 @@ pub(crate) struct Scratch {
 
 impl Scratch {
     /// The most buffer capacity (bytes) worth keeping between calls: a larger one is dropped.
-    pub(crate) const KEEP: usize = 64 * 1024;
+    const KEEP: usize = 64 * 1024;
 
     /// Whether this scratch is small enough to keep for the next call.
     pub(crate) fn keepable(&self) -> bool {
@@ -152,53 +157,41 @@ fn hex_digit(b: u8) -> Option<u8> {
 fn form_decode(piece: &[u8], out: &mut Vec<u8>) -> bool {
     let start = out.len();
     let mut rest = piece;
-    while let [b, tail @ ..] = rest {
-        rest = tail;
-        out.push(match *b {
-            b'+' => b' ',
-            b'%' => {
-                let [hi, lo, tail @ ..] = rest else {
-                    return false;
-                };
+    while let Some(at) = rest.iter().position(|&b| matches!(b, b'+' | b'%')) {
+        out.extend_from_slice(&rest[..at]);
+        out.push(match &rest[at..] {
+            [b'+', tail @ ..] => {
+                rest = tail;
+                b' '
+            }
+            [b'%', hi, lo, tail @ ..] => {
                 let (Some(hi), Some(lo)) = (hex_digit(*hi), hex_digit(*lo)) else {
                     return false;
                 };
                 rest = tail;
                 (hi << 4) | lo
             }
-            b => b,
+            _ => return false,
         });
     }
+    out.extend_from_slice(rest);
     std::str::from_utf8(&out[start..]).is_ok()
 }
 
-/// The `twilio` signed message of `url` and, for a form POST, its `form` body, after `room` bytes
-/// left for the origin: the path, `?query` when the request had one, then each distinct parameter's
-/// decoded name and value, sorted by name then value (a repeated identical pair once). The message is
-/// built in `scratch.message` (a decoded parameter is never longer than it was sent), and a form body
-/// is decoded once into `scratch`.
+/// Decode a form into distinct pairs in `scratch.decoded`, keeping their spans ordered by name
+/// and then by value.
 ///
 /// # Errors
 /// The form body's reason word: more than [`MAX_FORM_PAIRS`] non-empty pairs, or not text
 /// ([`form_decode`]).
-fn twilio_message(
-    room: usize,
-    url: &Url<'_>,
-    form: Option<&[u8]>,
-    scratch: &mut Scratch,
-) -> Result<(), &'static str> {
-    let body = form.unwrap_or_default();
+fn decode_form(body: &[u8], scratch: &mut Scratch) -> Result<(), &'static str> {
+    const BAD_FORM: &str = "bad-form-body";
     let pieces = || body.split(|b| *b == b'&').filter(|piece| !piece.is_empty());
     let count = pieces().take(MAX_FORM_PAIRS + 1).count();
     if count > MAX_FORM_PAIRS {
         return Err("too-many-form-pairs");
     }
-    let Scratch {
-        message,
-        decoded,
-        spans,
-    } = scratch;
-    message.clear();
+    let Scratch { decoded, spans, .. } = scratch;
     decoded.clear();
     spans.clear();
     for piece in pieces() {
@@ -208,11 +201,11 @@ fn twilio_message(
         };
         let at = decoded.len();
         if !form_decode(name, decoded) {
-            return Err("bad-form-body");
+            return Err(BAD_FORM);
         }
         let name_end = decoded.len();
         if !form_decode(value, decoded) {
-            return Err("bad-form-body");
+            return Err(BAD_FORM);
         }
         let end = decoded.len();
         let pair = (&decoded[at..name_end], &decoded[name_end..end]);
@@ -228,9 +221,21 @@ fn twilio_message(
             ),
         }
     }
+    Ok(())
+}
+
+/// Build the Twilio signed message after `room` bytes left for the origin: the path, optional
+/// `?query`, and the distinct decoded form pairs in name and value order.
+fn twilio_message<'s>(room: usize, url: &Url<'_>, scratch: &'s mut Scratch) -> &'s mut [u8] {
+    let Scratch {
+        message,
+        decoded,
+        spans,
+    } = scratch;
     // Only distinct, decoded pairs remain in `decoded`, so its length is exactly the
-    // form portion of the signed message. Reserve after validation using that length.
+    // form portion of the signed message.
     let query = url.query.map_or(0, |query| query.len() + 1);
+    message.clear();
     message.reserve(room + url.path.len() + query + decoded.len());
     message.resize(room, 0);
     message.extend_from_slice(url.path);
@@ -241,7 +246,7 @@ fn twilio_message(
     for span in &*spans {
         message.extend_from_slice(&decoded[span.start as usize..span.end as usize]);
     }
-    Ok(())
+    message
 }
 
 /// `message` (a [`twilio_message`] built with `room`) under `origin`: the origin is written so that
@@ -273,15 +278,15 @@ pub(crate) fn twilio_verify(
     scratch: &mut Scratch,
 ) -> Result<Digest, Refused> {
     const MISMATCH: Refused = Refused::Reject("twilio-mismatch");
+    decode_form(form.unwrap_or_default(), scratch).map_err(Refused::Reject)?;
+    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
+        return Err(MISMATCH);
+    };
     let room = url
         .origin
         .len()
         .max(alternate_origin.map_or(0, <[u8]>::len));
-    twilio_message(room, url, form, scratch).map_err(Refused::Reject)?;
-    let message = &mut scratch.message;
-    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
-        return Err(MISMATCH);
-    };
+    let message = twilio_message(room, url, scratch);
     let mut matched = false;
     for origin in [Some(url.origin), alternate_origin].into_iter().flatten() {
         let signed = under(message, room, origin);
@@ -318,7 +323,8 @@ pub(crate) fn body_sha256_matches(
         && digest
             .as_slice()
             .iter()
-            .flat_map(|b| [HEX[usize::from(b >> 4)], HEX[usize::from(b & 0xf)]])
+            .copied()
+            .flat_map(hex_pair)
             .zip(expected_hex)
             .all(|(want, got)| want == got.to_ascii_lowercase()))
 }

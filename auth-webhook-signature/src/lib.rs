@@ -68,7 +68,7 @@ use busbar_plugin_abi::records::{core_cfg, settled, tag, Full, Out, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::Auth;
 
-use signature::{Refused, HEX};
+use signature::{hex_pair, Refused};
 
 #[cfg(test)]
 #[path = "settings_schema_tests.rs"]
@@ -90,6 +90,8 @@ const WEBHOOK_ID_HEADER: &str = "webhook-id";
 const WEBHOOK_TIMESTAMP_HEADER: &str = "webhook-timestamp";
 /// The Standard Webhooks signature-list header.
 const WEBHOOK_SIGNATURE_HEADER: &str = "webhook-signature";
+const TWILIO_VARIANT: &str = "twilio";
+const STANDARD_WEBHOOKS_VARIANT: &str = "standard-webhooks";
 /// The head of a D_CARRIER item for a request header that carries the credential itself (no proof flag).
 const HEADER_CARRIER: auth::CarrierRec = auth::CarrierRec {
     place: auth::CF_HEADER,
@@ -139,16 +141,16 @@ impl Variant {
     /// The variant a settings `variant` names, if it names one.
     fn named(name: &str) -> Option<Self> {
         match name {
-            "twilio" => Some(Variant::Twilio),
-            "standard-webhooks" => Some(Variant::StandardWebhooks),
+            TWILIO_VARIANT => Some(Variant::Twilio),
+            STANDARD_WEBHOOKS_VARIANT => Some(Variant::StandardWebhooks),
             _ => None,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            Variant::Twilio => "twilio",
-            Variant::StandardWebhooks => "standard-webhooks",
+            Variant::Twilio => TWILIO_VARIANT,
+            Variant::StandardWebhooks => STANDARD_WEBHOOKS_VARIANT,
         }
     }
 
@@ -233,7 +235,9 @@ impl Settings {
             return Err("settings.subject: must not be empty");
         }
         s.signing_secret = match s.signing_secret {
-            Secret::Bound(handle) if (1..=65_535).contains(&handle) => Secret::Bound(handle),
+            Secret::Bound(handle) if (1..=u64::from(u16::MAX)).contains(&handle) => {
+                Secret::Bound(handle)
+            }
             Secret::Bound(_) => return Err("settings.signing_secret: not a secret reference"),
             Secret::Literal(literal) => Secret::Literal(signing_key(s.variant, &literal)?),
         };
@@ -275,8 +279,8 @@ pub(crate) struct ReplayKey {
 }
 
 impl ReplayKey {
-    /// `<form>/<ts>/`, the head every key form starts with, `ts` in decimal. The longest is 46
-    /// bytes: it always fits.
+    /// `<form>/<ts>/`, the head of a Standard Webhooks key, with `ts` in decimal. The longest
+    /// head is 46 bytes.
     fn head(form: &str, ts: u64) -> Self {
         let mut key = ReplayKey {
             bytes: [0; MAX_REPLAY_KEY],
@@ -287,7 +291,7 @@ impl ReplayKey {
         let mut rest = ts;
         loop {
             at -= 1;
-            digits[at] = HEX[(rest % 10) as usize];
+            digits[at] = b'0' + (rest % 10) as u8;
             rest /= 10;
             if rest == 0 {
                 break;
@@ -309,9 +313,13 @@ impl ReplayKey {
 
     /// Append `bytes` as lower-case hex; `None` = it does not fit.
     fn push_hex(&mut self, bytes: &[u8]) -> Option<()> {
-        bytes
-            .iter()
-            .try_for_each(|b| self.push(&[HEX[usize::from(b >> 4)], HEX[usize::from(b & 0xf)]]))
+        let end = self.len.checked_add(bytes.len().checked_mul(2)?)?;
+        let tail = self.bytes.get_mut(self.len..end)?;
+        for (pair, &byte) in tail.chunks_exact_mut(2).zip(bytes) {
+            pair.copy_from_slice(&hex_pair(byte));
+        }
+        self.len = end;
+        Some(())
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -323,8 +331,14 @@ impl ReplayKey {
 /// id, else `standard-webhooks-raw/<ts>/<lower-case hex of the id>`. `None` = the id makes it longer
 /// than [`MAX_REPLAY_KEY`]: the attempt is keyed by [`digest_replay_key`].
 pub(crate) fn replay_key(ts: u64, id: &[u8]) -> Option<ReplayKey> {
+    // The shortest head is the text form with a one-digit timestamp. An id that cannot fit
+    // under it cannot fit the longer hex form either.
+    const MIN_HEAD_LEN: usize = STANDARD_WEBHOOKS_VARIANT.len() + "/0/".len();
+    if id.len() > MAX_REPLAY_KEY - MIN_HEAD_LEN {
+        return None;
+    }
     if std::str::from_utf8(id).is_ok() {
-        let mut key = ReplayKey::head("standard-webhooks", ts);
+        let mut key = ReplayKey::head(STANDARD_WEBHOOKS_VARIANT, ts);
         key.push(id).map(|()| key)
     } else {
         let mut key = ReplayKey::head("standard-webhooks-raw", ts);
@@ -392,6 +406,7 @@ impl WebhookSignature {
     /// Judge one request: `Ok` identifies the sender, always with the replay claim of what was
     /// verified (no signature is admitted without one).
     fn judge(&self, h: &Host, req: &AuthReq<'_>) -> Result<Replay, Refused> {
+        const BODY_OVER_BOUND: Refused = Refused::Reject("body-over-bound");
         let headers = req.headers.get();
         // The bound this image states is the bound it holds to: a body longer than its signature is
         // said to cover is never verified, whatever its signature. Judged only for a request that
@@ -410,7 +425,7 @@ impl WebhookSignature {
                     .map(|line| line.value.get())
                     .ok_or(Refused::NotMine)?;
                 if over_bound {
-                    return Err(Refused::Reject("body-over-bound"));
+                    return Err(BODY_OVER_BOUND);
                 }
                 let signed = self.twilio(h, req, presented)?;
                 Ok(twilio_replay(signed.as_slice()))
@@ -439,9 +454,7 @@ impl WebhookSignature {
                 }
                 match (id, timestamp, signatures) {
                     (None, None, None) => Err(Refused::NotMine),
-                    (Some(_), Some(_), Some(_)) if over_bound => {
-                        Err(Refused::Reject("body-over-bound"))
-                    }
+                    (Some(_), Some(_), Some(_)) if over_bound => Err(BODY_OVER_BOUND),
                     (Some(id), Some(timestamp), Some(signatures)) => {
                         let message = signature::Message {
                             id,
@@ -567,10 +580,7 @@ impl Open for WebhookSignature {
             Secret::Literal(key) => key,
             Secret::Bound(handle) => {
                 // Settings::parse admitted only a handle in 1..=65535.
-                let handle = u32::try_from(handle).map_err(|_| {
-                    config_refusal("settings.signing_secret: not a secret reference")
-                })?;
-                let secret = need::secret(SecretHandle(handle)).await?;
+                let secret = need::secret(SecretHandle(handle as u32)).await?;
                 signing_key(settings.variant, &secret[..]).map_err(config_refusal)?
             }
         };

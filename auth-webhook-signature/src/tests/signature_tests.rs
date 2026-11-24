@@ -10,8 +10,9 @@ use super::*;
 fn twilio(url: &Url<'_>, form: Option<&[u8]>) -> Result<Vec<u8>, &'static str> {
     let room = url.origin.len();
     let mut scratch = Scratch::default();
-    twilio_message(room, url, form, &mut scratch)?;
-    Ok(under(&mut scratch.message, room, url.origin).to_vec())
+    decode_form(form.unwrap_or_default(), &mut scratch)?;
+    let message = twilio_message(room, url, &mut scratch);
+    Ok(under(message, room, url.origin).to_vec())
 }
 
 /// A presented tag decoded onto the stack.
@@ -360,11 +361,11 @@ fn one_message_buffer_signs_under_either_spelling_of_the_origin() {
         };
         let room = origin.len().max(alternate.len());
         let mut scratch = Scratch::default();
-        twilio_message(room, &url, Some(BODY), &mut scratch).expect("a form body");
-        let mut message = scratch.message;
+        decode_form(BODY, &mut scratch).expect("a form body");
+        let message = twilio_message(room, &url, &mut scratch);
         for spelling in [origin, alternate, origin] {
             assert_eq!(
-                under(&mut message, room, spelling),
+                under(message, room, spelling),
                 twilio_signed_string(&assembled(spelling, PATH, Some(QUERY)), &params),
                 "{}",
                 String::from_utf8_lossy(spelling)
