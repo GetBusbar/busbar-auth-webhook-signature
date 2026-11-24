@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The settled data-format stack (DEP-3): the runtime reads full JSON with sonic-rs. serde_json may
-//! appear only among the test dependencies, where `jsonschema` takes its values.
+//! The settled data-format stack (DEP-3): the runtime reads full JSON with sonic-rs. No manifest row
+//! and no source names serde_json (`jsonschema` may still pull it in transitively).
 
 use std::path::Path;
 
@@ -32,7 +32,7 @@ fn the_runtime_names_no_serde_json() {
     let json: Vec<&str> = rows
         .iter()
         .copied()
-        .filter(|row| row.starts_with("serde_json"))
+        .filter(|row| row.contains("serde_json"))
         .collect();
     assert!(json.is_empty(), "runtime serde_json: {json:?}");
 }
@@ -57,7 +57,7 @@ fn no_test_names_serde_json() {
     let rows: Vec<&str> = manifest
         .lines()
         .map(str::trim)
-        .filter(|row| row.starts_with("serde_json"))
+        .filter(|row| !row.starts_with('#') && row.contains("serde_json"))
         .collect();
     assert!(rows.is_empty(), "serde_json declared: {rows:?}");
 

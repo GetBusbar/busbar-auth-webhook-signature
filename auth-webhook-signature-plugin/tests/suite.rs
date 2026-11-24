@@ -782,6 +782,220 @@ fn a_body_over_the_stated_bound_is_refused_whatever_its_signature() {
     suites::auth(&PLUGIN, SW_SETTINGS, needs_with(SW_SECRET), &cases);
 }
 
+/// A body over the stated bound is judged only for a request that is this variant's: a Twilio form
+/// POST correctly signed for its parameters is refused one byte over, and the same body with no
+/// `x-twilio-signature` (or with no `webhook-*` header, for `standard-webhooks`) is not this plugin's
+/// request at all, so it stays `NOT_MINE` and a later plugin in the chain may claim it.
+#[test]
+fn the_body_bound_is_judged_only_for_this_variants_requests() {
+    let mut over = b"a=".to_vec();
+    over.resize(STATED_BODY_MAX + 1, b'b');
+    let value = "b".repeat(STATED_BODY_MAX - 1);
+    let sig = twilio_sign(TOKEN, SIGNED_URL, &[("a", value.as_str())]);
+    let l_over = [line("x-twilio-signature", &sig)];
+    let l_unrelated = [line("authorization", "Bearer something")];
+    let cases = [
+        AuthCase {
+            req: request("POST", PATH, QUERY, &l_over, &over, 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request("POST", PATH, QUERY, &[], &over, 0),
+            expect: Expect::NotMine,
+        },
+        AuthCase {
+            req: request("POST", PATH, QUERY, &l_unrelated, &over, 0),
+            expect: Expect::NotMine,
+        },
+    ];
+    suites::auth(&PLUGIN, TWILIO, needs_with(TOKEN.as_bytes()), &cases);
+
+    let cases = [
+        AuthCase {
+            req: request("POST", "/v1/webhooks/inbound", "", &[], &over, SW_NOW),
+            expect: Expect::NotMine,
+        },
+        AuthCase {
+            req: request(
+                "POST",
+                "/v1/webhooks/inbound",
+                "",
+                &l_unrelated,
+                &over,
+                SW_NOW,
+            ),
+            expect: Expect::NotMine,
+        },
+    ];
+    suites::auth(&PLUGIN, SW_SETTINGS, needs_with(SW_SECRET), &cases);
+}
+
+/// A JSON POST's `bodySHA256` must be exactly the 64 hex characters of the body's SHA-256, in either
+/// case: the upper-case spelling binds the body, and a digest one character short or one long does
+/// not, although its URL is properly signed.
+#[test]
+fn the_body_sha256_binding_takes_either_case_and_exactly_64_hex_chars() {
+    const IDENTITY: &str = "webhook-signature:twilio";
+    let json: &[u8] = br#"{"property": "value", "boolean": true}"#;
+    let hex = sha256_hex(json);
+    let upper = hex.to_ascii_uppercase();
+    let short = hex[..63].to_string();
+    let long = format!("{hex}0");
+    let queries = [upper, short, long].map(|digest| format!("tenant=acme&bodySHA256={digest}"));
+    let sigs = queries.clone().map(|query| {
+        twilio_sign(
+            TOKEN,
+            &format!("wss://edge.example.com/twilio/inbound?{query}"),
+            &[],
+        )
+    });
+    let lines = sigs.each_ref().map(|sig| [line("x-twilio-signature", sig)]);
+    let cases = [
+        AuthCase {
+            req: request("POST", PATH, &queries[0], &lines[0], json, 0),
+            expect: Expect::Subject(IDENTITY),
+        },
+        AuthCase {
+            req: request("POST", PATH, &queries[1], &lines[1], json, 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+        AuthCase {
+            req: request("POST", PATH, &queries[2], &lines[2], json, 0),
+            expect: Expect::Rejected(BAD_CREDENTIAL),
+        },
+    ];
+    suites::auth(&PLUGIN, TWILIO, needs_with(TOKEN.as_bytes()), &cases);
+}
+
+/// A verified Twilio POST claims `twilio-sha256/<hex SHA-256 of the signed message>` for a day: for a
+/// form POST the message is the URL then the sorted, distinct name and value pairs, and for a
+/// `bodySHA256` JSON POST it is the URL alone (the digest rides in it).
+#[test]
+fn a_verified_twilio_post_claims_the_digest_of_its_signed_message() {
+    const IDENTITY: &str = "webhook-signature:twilio";
+    let form: &[u8] = b"To=%2B18005551212&From=%2B1+234&CallSid=CA1&CallSid=CA1";
+    let params = [
+        ("CallSid", "CA1"),
+        ("From", "+1 234"),
+        ("To", "+18005551212"),
+    ];
+    let form_sig = twilio_sign(TOKEN, SIGNED_URL, &params);
+    let mut signed = SIGNED_URL.to_string();
+    for (name, value) in params {
+        signed.push_str(name);
+        signed.push_str(value);
+    }
+    let form_key = format!("twilio-sha256/{}", sha256_hex(signed.as_bytes()));
+
+    let json: &[u8] = br#"{"property": "value", "boolean": true}"#;
+    let json_query = format!("tenant=acme&bodySHA256={}", sha256_hex(json));
+    let json_url = format!("wss://edge.example.com/twilio/inbound?{json_query}");
+    let json_sig = twilio_sign(TOKEN, &json_url, &[]);
+    let json_key = format!("twilio-sha256/{}", sha256_hex(json_url.as_bytes()));
+
+    let l_form = [line("x-twilio-signature", &form_sig)];
+    let l_json = [line("x-twilio-signature", &json_sig)];
+    let cases = [
+        AuthCase {
+            req: request("POST", PATH, QUERY, &l_form, form, 0),
+            expect: Expect::SubjectReplay {
+                subject: IDENTITY,
+                key: form_key.as_bytes(),
+                ttl_s: 86_400,
+            },
+        },
+        AuthCase {
+            req: request("POST", PATH, &json_query, &l_json, json, 0),
+            expect: Expect::SubjectReplay {
+                subject: IDENTITY,
+                key: json_key.as_bytes(),
+                ttl_s: 86_400,
+            },
+        },
+    ];
+    suites::auth(&PLUGIN, TWILIO, needs_with(TOKEN.as_bytes()), &cases);
+}
+
+/// Header names are matched ASCII case-insensitively, and for `standard-webhooks` the FIRST line of
+/// each name is the one judged: a later duplicate of `webhook-id` is ignored when the first is the
+/// signed id, and a signed id placed second is not the id judged.
+#[test]
+fn header_names_match_in_any_ascii_case_and_the_first_line_of_a_name_wins() {
+    const SENDER: &str = "conformance-sender";
+    let get_sig = twilio_sign(TOKEN, SIGNED_URL, &[]);
+    let l_twilio = [line("X-Twilio-Signature", &get_sig)];
+    let cases = [AuthCase {
+        req: request("GET", PATH, QUERY, &l_twilio, b"", 0),
+        expect: Expect::Subject("webhook-signature:twilio"),
+    }];
+    suites::auth(&PLUGIN, TWILIO, needs_with(TOKEN.as_bytes()), &cases);
+
+    let mixed = [
+        line("Webhook-Id", SW_ID),
+        line("WEBHOOK-TIMESTAMP", SW_TS),
+        line("Webhook-Signature", SW_SIG),
+    ];
+    let first_wins = [
+        line("webhook-id", SW_ID),
+        line("webhook-id", "msg_other"),
+        line("webhook-timestamp", SW_TS),
+        line("webhook-signature", SW_SIG),
+    ];
+    let second_ignored = [
+        line("webhook-id", "msg_other"),
+        line("webhook-id", SW_ID),
+        line("webhook-timestamp", SW_TS),
+        line("webhook-signature", SW_SIG),
+    ];
+    // Each accepted delivery is run alone, so each is a first delivery.
+    for lines in [&mixed[..], &first_wins[..]] {
+        let cases = [AuthCase {
+            req: request("POST", "/v1/webhooks/inbound", "", lines, SW_BODY, SW_NOW),
+            expect: Expect::Subject(SENDER),
+        }];
+        suites::auth(&PLUGIN, SW_SETTINGS, needs_with(SW_SECRET), &cases);
+    }
+    let cases = [AuthCase {
+        req: request(
+            "POST",
+            "/v1/webhooks/inbound",
+            "",
+            &second_ignored,
+            SW_BODY,
+            SW_NOW,
+        ),
+        expect: Expect::Rejected(BAD_CREDENTIAL),
+    }];
+    suites::auth(&PLUGIN, SW_SETTINGS, needs_with(SW_SECRET), &cases);
+}
+
+/// A `webhook-id` too long for the text replay key is claimed under the digest form
+/// `standard-webhooks-sha256/<timestamp>/<hex SHA-256 of the id>`, held to the end of the tolerance
+/// window (`ts + 300 - now + 1`, so 301 when `now` is the timestamp).
+#[test]
+fn a_webhook_id_too_long_for_the_text_key_is_claimed_by_its_digest() {
+    let id = format!("msg_{}", "x".repeat(300));
+    let sig = sw_sign(&id, SW_TS, SW_BODY);
+    let lines = [
+        line("webhook-id", &id),
+        line("webhook-timestamp", SW_TS),
+        line("webhook-signature", &sig),
+    ];
+    let key = format!(
+        "standard-webhooks-sha256/{SW_TS}/{}",
+        sha256_hex(id.as_bytes())
+    );
+    let cases = [AuthCase {
+        req: request("POST", "/v1/webhooks/inbound", "", &lines, SW_BODY, SW_NOW),
+        expect: Expect::SubjectReplay {
+            subject: "conformance-sender",
+            key: key.as_bytes(),
+            ttl_s: 301,
+        },
+    }];
+    suites::auth(&PLUGIN, SW_SETTINGS, needs_with(SW_SECRET), &cases);
+}
+
 // ---- settings: the migration of `open` ----
 
 /// Older settings hold the signing secret itself. An upgrade boot leaves that string at the secret's

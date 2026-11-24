@@ -95,10 +95,10 @@ The plugin accepts existing base64 secrets that decode to a nonempty key, with a
   `standard-webhooks` delivery, every `twilio` request other than GET or HEAD) that the host did not
   lend: reject. The client sees one opaque reject. The reject names a short `reason` word (`stale`,
   `bad-id`, `bad-timestamp`, `bad-signature`, `partial-headers`, `twilio-mismatch`,
-  `body-digest-mismatch`, `bad-form-body`, `too-many-form-pairs`, `get-with-body`), which the host
-  writes to the operator's logs; when the host logs at info the plugin log also records it with
-  `module = "webhook-signature"`, the variant and the escaped configured subject. Neither ever
-  carries a signature, secret or body.
+  `body-digest-mismatch`, `bad-form-body`, `too-many-form-pairs`, `get-with-body`, and
+  `body-over-bound` for a body over 1 MiB), which the host writes to the operator's logs; when
+  the host logs at info the plugin log also records it with `module = "webhook-signature"`, the
+  variant and the escaped configured subject. Neither ever carries a signature, secret or body.
 
 An instance names and strips only its own variant's header lines.
 
@@ -108,7 +108,10 @@ A verified `standard-webhooks` identity carries a replay key naming the attempt:
 `webhook-timestamp` and its `webhook-id`, `standard-webhooks/<webhook-timestamp>/<webhook-id>` (the
 timestamp as its decimal value; a webhook-id that is not UTF-8 is keyed
 `standard-webhooks-raw/<webhook-timestamp>/<lower-case hex>`, so distinct byte ids cannot collapse
-into one key through lossy text conversion). Its TTL is the rest of the tolerance window in which
+into one key through lossy text conversion; an id whose key in its form would pass the 256 bytes
+the kernel's replay claim takes is keyed
+`standard-webhooks-sha256/<webhook-timestamp>/<lower-case hex SHA-256 of the id>`). Its TTL is the
+rest of the tolerance window in which
 that timestamp is acceptable, plus one second. The kernel refuses the same key again inside the
 window, so a byte-identical replay of an admitted request is refused, and after the window it is
 stale anyway. The key is not the webhook-id alone: per the Standard Webhooks spec a sender's retry

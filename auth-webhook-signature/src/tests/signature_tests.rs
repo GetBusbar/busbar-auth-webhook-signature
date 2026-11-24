@@ -368,6 +368,59 @@ fn standard_webhooks_identifier_grammar() {
     }
 }
 
+/// The reason word of a refused message's metadata at `now` (tolerance 300 s); `None` = it passes.
+fn metadata_reason(id: &[u8], timestamp: &[u8], now: u64) -> Option<&'static str> {
+    let message = Message {
+        id,
+        timestamp,
+        body: b"",
+        signatures: b"",
+    };
+    match message.validate_metadata(now, 300) {
+        Ok(_) => None,
+        Err(Refused::Reject(reason)) => Some(reason),
+        Err(_) => panic!("metadata is refused only by a reason word"),
+    }
+}
+
+/// The reason words of the metadata check: a timestamp outside the tolerance, either way, is `stale`;
+/// one that is no decimal count of seconds (or is empty) is `bad-timestamp`; and both are judged
+/// before the identifier, so a bad id never masks them.
+#[test]
+fn standard_webhooks_metadata_reason_words() {
+    assert_eq!(metadata_reason(b"msg_1", b"1000", 1000), None);
+    assert_eq!(metadata_reason(b"msg_1", b"1000", 1300), None);
+    assert_eq!(metadata_reason(b"msg_1", b"1000", 700), None);
+    assert_eq!(metadata_reason(b"msg_1", b"1000", 1301), Some("stale"));
+    assert_eq!(metadata_reason(b"msg_1", b"1000", 699), Some("stale"));
+    for bad in [&b""[..], b" ", b"soon", b"-1", b"+1", b"1.5", b"12 34"] {
+        assert_eq!(
+            metadata_reason(b"msg_1", bad, 1000),
+            Some("bad-timestamp"),
+            "{bad:?}"
+        );
+    }
+    // Judged before the identifier.
+    assert_eq!(metadata_reason(b"", b"soon", 1000), Some("bad-timestamp"));
+    assert_eq!(metadata_reason(b"a.b", b"", 1000), Some("bad-timestamp"));
+    assert_eq!(metadata_reason(b"", b"1000", 5000), Some("stale"));
+    assert_eq!(metadata_reason(b"a.b", b"1000", 0), Some("stale"));
+    assert_eq!(metadata_reason(b"", b"1000", 1000), Some("bad-id"));
+}
+
+/// A scratch is kept for the next call only while its two byte buffers stay within [`Scratch::KEEP`]:
+/// a fresh one is kept, one grown past it in either buffer is dropped.
+#[test]
+fn a_scratch_grown_past_the_keep_limit_is_not_kept() {
+    assert!(Scratch::default().keepable());
+    let mut message_grown = Scratch::default();
+    message_grown.message.reserve(Scratch::KEEP + 1);
+    assert!(!message_grown.keepable());
+    let mut decoded_grown = Scratch::default();
+    decoded_grown.decoded.reserve(Scratch::KEEP + 1);
+    assert!(!decoded_grown.keepable());
+}
+
 /// One message buffer serves both accepted spellings of the origin: each is written so that it
 /// ends where the path starts, whichever of the two is the longer, in either order of use.
 #[test]
