@@ -23,24 +23,35 @@ Configured under the `webhook-signature` module name. Settings are one JSON obje
 | key | variant | meaning |
 |---|---|---|
 | `variant` | both, required | `twilio` or `standard-webhooks` |
-| `origin` | `twilio`, required | the scheme and authority the sender requested, exactly as configured at the sender (e.g. `wss://edge.example.com`); no path, query or fragment. The signed URL is this plus the received path and query. A signature over the same URL with the scheme's default port added or removed (`:443` for `https`/`wss`, `:80` for `http`/`ws`) also verifies. |
-| `tolerance_secs` | `standard-webhooks` | allowed distance between `webhook-timestamp` and now, either direction (default 300) |
+| `origin` | `twilio`, required | the scheme and authority Twilio signs (e.g. `wss://edge.example.com`), with no path, query or fragment. The signed URL is this plus the received path and query. A signature over the same URL with the scheme's default port added or removed (`:443` for `https`/`wss`, `:80` for `http`/`ws`) also verifies. |
+| `tolerance_secs` | `standard-webhooks` | allowed distance between `webhook-timestamp` and now in either direction, in seconds (default 300, effective maximum 43,199). Zero requires the timestamp to equal the receiver's current second. |
 | `subject` | both, optional | the identity a verified request is attributed to (default `webhook-signature:<variant>`) |
 | `signing_secret` | both, required | the shared signing secret, as a secret reference (see Secret) |
 
 The default subject is shared by instances of the same variant. Set an explicit, distinct subject
 when deliveries from different configured receivers must be attributed to different identities.
 
+For HTTP or HTTPS Voice and SMS callbacks, omit any username and password from the configured
+`origin`. Omit the explicit port for HTTPS Voice callbacks. Retain any explicit port for SMS
+callbacks and HTTP Voice callbacks. See [Twilio's webhook signature rules](https://www.twilio.com/docs/usage/security#a-few-notes).
+
+Standard Webhooks instances configured above 43,199 seconds still open and log a warning with the
+requested and effective values. The lower effective tolerance means a delivery with more than
+43,199 seconds of timestamp skew is refused. This cap keeps the complete symmetric acceptance
+window, including both endpoints, within the kernel's 86,400-second replay claim limit.
+
 Variants:
 
 * `twilio`: HMAC-SHA1 over the URL plus the sorted POST form parameters (a JSON POST binds its body
   through `bodySHA256`), in `X-Twilio-Signature`. A GET or HEAD (a Media Streams upgrade) signs the URL
   alone, so one that carries a body is rejected. A form body may carry at most 1024 non-empty
-  `name=value` pairs, far above what Twilio sends; one with more is rejected before anything is
-  allocated for it, and any other body is decoded once, so an unauthenticated body costs about two
-  copies of itself to judge, released when the call returns.
+  `name=value` pairs, far above what Twilio sends. The verifier checks the pair count before allocating
+  buffers for the form and decodes it once if it fits the limit. Each verifier instance can retain
+  up to 64 sets of scratch buffers for reuse, with up to 64 KiB each for the signed message and
+  decoded form, plus space for the bounded list of parameter spans.
 * `standard-webhooks`: the Standard Webhooks specification, HMAC-SHA256 over `id.timestamp.body`, in
-  `webhook-id`, `webhook-timestamp` and `webhook-signature`.
+  `webhook-id`, `webhook-timestamp` and `webhook-signature`. Senders must use nonempty
+  `webhook-id` values without ASCII periods (`.`).
 
 ### Retries and replay
 
@@ -68,16 +79,22 @@ secret is a new instance holding the new key alone, so the old secret stops veri
 the new instance is swapped in (there is no window in which both verify), and a refused open leaves
 the instance that was serving in place. The secret is never logged or echoed.
 
+When generating a new Standard Webhooks HMAC signing secret, use 24–64 cryptographically random
+bytes and serialize them as base64 with a `whsec_` prefix, as specified by
+[Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md#signature-scheme).
+The plugin accepts existing base64 secrets that decode to a nonempty key, with an optional
+`whsec_` prefix.
+
 ### Verdicts
 
 * none of the variant's headers present: `NOT_MINE` (not this plugin's credential; a chain whose only
   alternative is this one is then refused);
-* a signature that verifies (and, for `standard-webhooks`, a timestamp inside the tolerance): identity
-  (the `subject`);
+* a signature that verifies yields the configured identity (`subject`). Standard Webhooks also
+  requires an ID that follows the grammar above and a timestamp inside the tolerance.
 * anything else, including a partial header set, or a request whose signature covers a body (every
   `standard-webhooks` delivery, every `twilio` request other than GET or HEAD) that the host did not
   lend: reject. The client sees one opaque reject. The reject names a short `reason` word (`stale`,
-  `bad-timestamp`, `bad-signature`, `partial-headers`, `twilio-mismatch`,
+  `bad-id`, `bad-timestamp`, `bad-signature`, `partial-headers`, `twilio-mismatch`,
   `body-digest-mismatch`, `bad-form-body`, `too-many-form-pairs`, `get-with-body`), which the host
   writes to the operator's logs; when the host logs at info the plugin log also records it with
   `module = "webhook-signature"`, the variant and the escaped configured subject. Neither ever
@@ -99,14 +116,20 @@ keeps the webhook-id but carries a new `webhook-timestamp` and a new signature, 
 retry inside the tolerance window is a new attempt and is accepted. A receiver that must process
 each event once deduplicates on the webhook-id itself, as the spec's idempotency guidance says.
 
+This replay guarantee depends on a consistent effective tolerance across reloads and on all nodes
+sharing the provider's claims. Increasing the tolerance can extend acceptance beyond the expiry
+of claims created under the earlier, shorter window.
+
 A verified `twilio` identity carries a replay key naming the signed request itself:
 `twilio-sha256/<lower-case hex SHA-256 of the signed message>` (the URL under the configured
-`origin`, then the sorted parameters, exactly what Twilio signs; one key whichever default-port
-spelling it was signed with). A Twilio signature has no nonce or timestamp, so its TTL is the
-longest claim the kernel holds, 86400 seconds: a byte-identical copy of an admitted request inside
-that day is refused. Give each signed URL something per call or per event (a Media Stream's
-`/twilio/{call_id}` path, a `CallSid` or status parameter in the body) so that two legitimate
-requests are never byte-identical. The key holds a digest, never the signature.
+`origin`, followed by the sorted parameters). Both accepted default-port spellings produce the
+same key for a given configuration. Keep the same `origin` spelling for a provider across reloads
+and nodes that share a replay store to keep its replay keys consistent. A Twilio signature has no
+nonce or timestamp, so its TTL is the longest claim the kernel holds, 86400 seconds: a byte-identical
+copy of an admitted request inside that day is refused. Give each signed URL something per call or
+per event (a Media Stream's `/twilio/{call_id}` path, a `CallSid` or status parameter in the body)
+so that two legitimate requests are never byte-identical. The key holds a digest, never the
+signature.
 
 The kernel stores each claim under the configured provider name (the `identity-providers:` key,
 `<provider>/<key>`), so two differently configured instances never share a claim; one provider
@@ -116,7 +139,7 @@ and one secret and shares its claims on purpose.
 ## Build
 
 ```bash
-cargo build --release -p busbar-auth-webhook-signature-plugin
+cargo build --release -p busbar-auth-webhook-signature-plugin --features dropped-in
 ```
 
 ## Tests

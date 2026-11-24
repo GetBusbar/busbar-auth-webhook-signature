@@ -82,6 +82,10 @@ mod settings_tests;
 #[path = "tests/replay_key_tests.rs"]
 mod replay_key_tests;
 
+#[cfg(test)]
+#[path = "tests/refusal_tests.rs"]
+mod refusal_tests;
+
 /// The header a `twilio` signature is presented in (matched ASCII case-insensitively).
 const TWILIO_SIGNATURE_HEADER: &str = "x-twilio-signature";
 /// The Standard Webhooks message id header.
@@ -117,6 +121,10 @@ pub(crate) const MAX_REPLAY_KEY: usize = 256;
 /// The longest a replay claim is held, in seconds: the top of the `ReplayRec` ttl clamp core applies
 /// (IF §8.3, `1..=86_400`).
 pub(crate) const MAX_REPLAY_TTL_S: u64 = 86_400;
+
+/// A timestamp first accepted `tolerance` seconds in the future needs a claim of `2 * tolerance + 1`
+/// seconds to cover the entire inclusive window.
+const MAX_TOLERANCE_SECS: u64 = (MAX_REPLAY_TTL_S - 1) / 2;
 
 /// The settings position that holds the signing secret (`D_SECRET_PATH`, JSON Pointer).
 const SECRET_PATH: &str = "/signing_secret";
@@ -174,18 +182,19 @@ pub(crate) enum Secret {
 pub(crate) struct Settings {
     /// The sender's algorithm.
     pub variant: Variant,
-    /// `twilio` only, and required there: the scheme and authority the SENDER requested — exactly
-    /// as configured at the sender (for a Twilio Media Stream, the scheme and host of the
-    /// `<Stream url>`, e.g. `wss://edge.example.com`). The signed URL is this, then the received
-    /// path and query, byte for byte. A signature over the same URL with the scheme's default port
-    /// added or removed (`:443` for `https`/`wss`, `:80` for `http`/`ws`) also verifies, as Twilio's
-    /// reference validators accept; no other spelling does (a trailing `/` added to or removed from
-    /// the path is another URL: Twilio signs the exact URL it requests, and its validators toggle
-    /// only the port). Configuration rather than read off the request, because the
-    /// sender signs the URL it was given, not whatever authority a front proxy forwards.
+    /// The scheme and authority Twilio signs. Required for `twilio`. For a Twilio Media Stream, use
+    /// the scheme and host of the `<Stream url>`, e.g. `wss://edge.example.com`. For HTTP and HTTPS
+    /// Voice and SMS callbacks, omit any username and password. Omit the explicit port for HTTPS
+    /// Voice, and retain any explicit port for SMS and HTTP Voice.
+    ///
+    /// The signed URL is this origin followed by the received path and query, byte for byte.
+    /// Verification also accepts the same URL with its default port added or removed
+    /// (`:443` for `https`/`wss`, `:80` for `http`/`ws`), as Twilio's reference validators do. A
+    /// trailing slash changes the signed path. Configure the origin explicitly so verification uses
+    /// Twilio's signing origin even when a front proxy forwards a different authority.
     pub origin: Option<String>,
     /// `standard-webhooks` only: the allowed distance, in seconds, between `webhook-timestamp` and
-    /// now, either direction. Default [`DEFAULT_TOLERANCE_SECS`].
+    /// now, either direction. Default [`DEFAULT_TOLERANCE_SECS`], capped at [`MAX_TOLERANCE_SECS`] on open.
     pub tolerance_secs: Option<u64>,
     /// The identity a verified request is attributed to. Default `webhook-signature:<variant>`.
     pub subject: Option<String>,
@@ -389,7 +398,7 @@ pub(crate) struct WebhookSignature {
     /// `twilio` only: the configured origin with its scheme's default port added (if absent) or
     /// removed (if present), the other URL form Twilio's reference validators accept.
     alt_origin: Option<String>,
-    /// `standard-webhooks`: the tolerance, the default when the settings state none.
+    /// The effective `standard-webhooks` tolerance used for verification and replay retention.
     tolerance_secs: u64,
     /// The identity's subject, the default when the settings state none.
     subject: String,
@@ -566,7 +575,7 @@ impl WebhookSignature {
 }
 
 impl Open for WebhookSignature {
-    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let (settings, older) = config.with(|bag| {
             Settings::parse(bag)
                 .map_err(config_refusal)
@@ -585,11 +594,21 @@ impl Open for WebhookSignature {
             }
         };
         let origin = settings.origin.unwrap_or_default();
+        let requested_tolerance = settings.tolerance_secs.unwrap_or(DEFAULT_TOLERANCE_SECS);
+        let tolerance_secs = requested_tolerance.min(MAX_TOLERANCE_SECS);
+        if requested_tolerance > tolerance_secs && h.log_enabled(level::WARN) {
+            h.log(
+                level::WARN,
+                &format!(
+                    "webhook-signature: capping settings.tolerance_secs from {requested_tolerance} to {tolerance_secs} seconds"
+                ),
+            );
+        }
         Ok(WebhookSignature {
             variant: settings.variant,
             alt_origin: config::parts(&origin).and_then(|origin| origin.default_port_toggled()),
             origin,
-            tolerance_secs: settings.tolerance_secs.unwrap_or(DEFAULT_TOLERANCE_SECS),
+            tolerance_secs,
             subject: settings
                 .subject
                 .unwrap_or_else(|| settings.variant.default_subject()),
@@ -642,21 +661,28 @@ impl Open for WebhookSignature {
     }
 }
 
+impl From<Refused> for Fail {
+    fn from(refusal: Refused) -> Self {
+        match refusal {
+            Refused::NotMine => Fail::refused(auth::NOT_MINE),
+            Refused::Reject(reason) => Fail::refused_because(auth::BAD_CREDENTIAL, reason),
+            Refused::Crypto(error) => error.into(),
+        }
+    }
+}
+
 impl Auth for WebhookSignature {
     /// Pure compute over the request: the signature of this instance's variant, or `NOT_MINE` when its
     /// header is absent. Every identity carries its replay claim; a Standard Webhooks identity also
     /// strips its own two other lines. Core never verdict-caches an `FB_NEEDS_BODY` instance, and the
     /// answer says so.
     fn verify(&self, h: &Host, req: &AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
-        let replay = match self.judge(h, req) {
-            Ok(replay) => replay,
-            Err(Refused::NotMine) => return Err(Fail::refused(auth::NOT_MINE)),
-            Err(Refused::Reject(reason)) => {
+        let replay = self.judge(h, req).map_err(|refusal| {
+            if let Refused::Reject(reason) = refusal {
                 self.log_reject(h, reason);
-                return Err(Fail::refused(auth::BAD_CREDENTIAL));
             }
-            Err(Refused::Crypto(e)) => return Err(e.into()),
-        };
+            Fail::from(refusal)
+        })?;
         out.put_text(tag::ID_SUBJECT, &self.subject)?;
         if self.variant == Variant::StandardWebhooks {
             out.put_text(auth::tag::STRIP, WEBHOOK_ID_HEADER)?;

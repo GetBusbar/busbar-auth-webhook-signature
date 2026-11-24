@@ -345,6 +345,29 @@ fn the_standard_webhooks_message_and_timestamp() {
     }
 }
 
+#[test]
+fn standard_webhooks_identifier_grammar() {
+    let message = |id| Message {
+        id,
+        timestamp: b"42",
+        body: b"",
+        signatures: b"",
+    };
+
+    for id in [&b"msg_42"[..], b"\xff"] {
+        assert!(message(id).validate_metadata(42, 0).is_ok(), "{id:?}");
+    }
+    for id in [&b""[..], b"."] {
+        assert!(
+            matches!(
+                message(id).validate_metadata(42, 0),
+                Err(Refused::Reject("bad-id"))
+            ),
+            "{id:?}"
+        );
+    }
+}
+
 /// One message buffer serves both accepted spellings of the origin: each is written so that it
 /// ends where the path starts, whichever of the two is the longer, in either order of use.
 #[test]

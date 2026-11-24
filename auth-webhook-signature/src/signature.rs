@@ -7,8 +7,8 @@
 //! `Digest::ct_eq`. The Standard Webhooks message is handed to the host as parts (`HostExt::hmac_parts`,
 //! core 3.0), so the body is MACed where it lies and never copied. The Twilio message is not a
 //! concatenation of request bytes (its parameters are decoded, sorted and deduplicated), so it is built
-//! once in reusable buffers sized for the canonical message. They only ever hold request data
-//! (never the key).
+//! once in scratch buffers that hold request data. Each verifier instance can retain up to 64
+//! bounded sets of these buffers for reuse.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -100,9 +100,9 @@ impl Drop for Tag {
 pub(crate) const MAX_FORM_PAIRS: usize = 1024;
 
 /// The buffers one `twilio` verification builds in: the signed message, the decoded form bytes and the
-/// parameters' spans in them. A verifier keeps a few and lends one per call, cleared on use, so a
-/// request reuses their capacity (a body is bounded by `MAX_SIGNED_BODY`, a parameter count by
-/// [`MAX_FORM_PAIRS`]).
+/// parameters' spans in them. A verifier reuses a set when one is available. Before building the
+/// message it resets the buffer lengths, and the buffers can grow as needed. The body is bounded by
+/// `MAX_SIGNED_BODY` and the parameter count by [`MAX_FORM_PAIRS`].
 #[derive(Default)]
 pub(crate) struct Scratch {
     message: Vec<u8>,
@@ -111,8 +111,8 @@ pub(crate) struct Scratch {
 }
 
 impl Scratch {
-    /// The most buffer capacity (bytes) worth keeping between calls: a larger one is dropped.
-    const KEEP: usize = 64 * 1024;
+    /// The largest capacity in bytes retained between calls for each of `message` and `decoded`.
+    pub(crate) const KEEP: usize = 64 * 1024;
 
     /// Whether this scratch is small enough to keep for the next call.
     pub(crate) fn keepable(&self) -> bool {
@@ -369,14 +369,32 @@ pub(crate) struct Message<'a> {
     pub signatures: &'a [u8],
 }
 
+impl Message<'_> {
+    /// Validate the metadata and return the signed timestamp bytes and their value in seconds.
+    fn validate_metadata(&self, now: u64, tolerance_secs: u64) -> Result<(&[u8], u64), Refused> {
+        let timestamp = self.timestamp.trim_ascii();
+        let Some(ts) = parse_timestamp(timestamp) else {
+            return Err(Refused::Reject("bad-timestamp"));
+        };
+        if now.abs_diff(ts) > tolerance_secs {
+            return Err(Refused::Reject("stale"));
+        }
+        // The first period delimits the raw identifier in the signed message.
+        if self.id.is_empty() || self.id.contains(&b'.') {
+            return Err(Refused::Reject("bad-id"));
+        }
+        Ok((timestamp, ts))
+    }
+}
+
 /// Verify one Standard Webhooks message: only `v1` entries of its signature list are judged, `now` is
 /// the wall clock in seconds, `tolerance_secs` the allowed skew either way.
 ///
 /// `Ok` carries the timestamp, in seconds.
 ///
 /// # Errors
-/// The reason word (the timestamp is malformed or outside the tolerance, no `v1` entry matches), or
-/// the host's crypto failing.
+/// The reason word (invalid identifier, malformed timestamp, timestamp outside the tolerance, or no
+/// matching `v1` entry), or the host's crypto failing.
 pub(crate) fn standard_webhooks_verify(
     h: &Host,
     key: &[u8],
@@ -384,13 +402,7 @@ pub(crate) fn standard_webhooks_verify(
     now: u64,
     tolerance_secs: u64,
 ) -> Result<u64, Refused> {
-    let timestamp = message.timestamp.trim_ascii();
-    let Some(ts) = parse_timestamp(timestamp) else {
-        return Err(Refused::Reject("bad-timestamp"));
-    };
-    if now.abs_diff(ts) > tolerance_secs {
-        return Err(Refused::Reject("stale"));
-    }
+    let (timestamp, ts) = message.validate_metadata(now, tolerance_secs)?;
     let signed = standard_parts(message.id, timestamp, message.body);
     let expected = h.hmac_parts(Hash::Sha256, key, &signed)?;
     let matched = message
