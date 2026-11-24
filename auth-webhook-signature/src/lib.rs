@@ -392,48 +392,68 @@ impl WebhookSignature {
     /// Judge one request: `Ok` identifies the sender, always with the replay claim of what was
     /// verified (no signature is admitted without one).
     fn judge(&self, h: &Host, req: &AuthReq<'_>) -> Result<Replay, Refused> {
-        // The first line named `name` (ASCII case-insensitive), as presented.
-        let line = |name: &str| {
-            req.headers
-                .get()
-                .iter()
-                .find(|line| line.name.get().eq_ignore_ascii_case(name))
-                .map(|line| line.value.get())
-        };
+        let headers = req.headers.get();
         // The bound this image states is the bound it holds to: a body longer than its signature is
         // said to cover is never verified, whatever its signature. Judged only for a request that
         // is this variant's (its header is present), so another instance's request stays NOT_MINE.
-        let over_bound =
-            !u64::try_from(req.body.get().len()).is_ok_and(|len| len <= MAX_SIGNED_BODY);
+        let body = req.body.get();
+        let over_bound = !u64::try_from(body.len()).is_ok_and(|len| len <= MAX_SIGNED_BODY);
         match self.variant {
             Variant::Twilio => {
-                let presented = line(TWILIO_SIGNATURE_HEADER).ok_or(Refused::NotMine)?;
+                let presented = headers
+                    .iter()
+                    .find(|line| {
+                        line.name
+                            .get()
+                            .eq_ignore_ascii_case(TWILIO_SIGNATURE_HEADER)
+                    })
+                    .map(|line| line.value.get())
+                    .ok_or(Refused::NotMine)?;
                 if over_bound {
                     return Err(Refused::Reject("body-over-bound"));
                 }
                 let signed = self.twilio(h, req, presented)?;
                 Ok(twilio_replay(signed.as_slice()))
             }
-            Variant::StandardWebhooks => match (
-                line(WEBHOOK_ID_HEADER),
-                line(WEBHOOK_TIMESTAMP_HEADER),
-                line(WEBHOOK_SIGNATURE_HEADER),
-            ) {
-                (None, None, None) => Err(Refused::NotMine),
-                (Some(_), Some(_), Some(_)) if over_bound => {
-                    Err(Refused::Reject("body-over-bound"))
+            Variant::StandardWebhooks => {
+                // Keep the first line of each name, regardless of header order or ASCII case.
+                let (mut id, mut timestamp, mut signatures) = (None, None, None);
+                for line in headers {
+                    let name = line.name.get();
+                    if id.is_none() && name.eq_ignore_ascii_case(WEBHOOK_ID_HEADER) {
+                        id = Some(line.value.get());
+                    } else if timestamp.is_none()
+                        && name.eq_ignore_ascii_case(WEBHOOK_TIMESTAMP_HEADER)
+                    {
+                        timestamp = Some(line.value.get());
+                    } else if signatures.is_none()
+                        && name.eq_ignore_ascii_case(WEBHOOK_SIGNATURE_HEADER)
+                    {
+                        signatures = Some(line.value.get());
+                    } else {
+                        continue;
+                    }
+                    if id.is_some() && timestamp.is_some() && signatures.is_some() {
+                        break;
+                    }
                 }
-                (Some(id), Some(timestamp), Some(signatures)) => {
-                    let message = signature::Message {
-                        id,
-                        timestamp,
-                        body: req.body.get(),
-                        signatures,
-                    };
-                    self.standard_webhooks(h, &message, req.now_s)
+                match (id, timestamp, signatures) {
+                    (None, None, None) => Err(Refused::NotMine),
+                    (Some(_), Some(_), Some(_)) if over_bound => {
+                        Err(Refused::Reject("body-over-bound"))
+                    }
+                    (Some(id), Some(timestamp), Some(signatures)) => {
+                        let message = signature::Message {
+                            id,
+                            timestamp,
+                            body,
+                            signatures,
+                        };
+                        self.standard_webhooks(h, &message, req.now_s)
+                    }
+                    _ => Err(Refused::Reject("partial-headers")),
                 }
-                _ => Err(Refused::Reject("partial-headers")),
-            },
+            }
         }
     }
 

@@ -7,8 +7,8 @@
 //! `Digest::ct_eq`. The Standard Webhooks message is handed to the host as parts (`HostExt::hmac_parts`,
 //! core 3.0), so the body is MACed where it lies and never copied. The Twilio message is not a
 //! concatenation of request bytes (its parameters are decoded, sorted and deduplicated), so it is built
-//! once, in buffers allocated at their bound and released when the call returns. They only ever hold
-//! request data (never the key), and nothing outlives the call.
+//! once in reusable buffers sized for the canonical message. They only ever hold request data
+//! (never the key).
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -96,7 +96,7 @@ pub(crate) const MAX_FORM_PAIRS: usize = 1024;
 
 /// The buffers one `twilio` verification builds in: the signed message, the decoded form bytes and the
 /// parameters' spans in them. A verifier keeps a few and lends one per call, cleared on use, so a
-/// request allocates none of them (a body is bounded by `MAX_SIGNED_BODY`, a parameter count by
+/// request reuses their capacity (a body is bounded by `MAX_SIGNED_BODY`, a parameter count by
 /// [`MAX_FORM_PAIRS`]).
 #[derive(Default)]
 pub(crate) struct Scratch {
@@ -115,21 +115,23 @@ impl Scratch {
     }
 }
 
-/// One decoded form parameter: where its name starts in the decoded bytes, and the lengths of its
-/// name and value.
+/// One decoded form parameter: the byte offsets of its name, value, and end. Decoding never
+/// increases the input length, so the body limit bounds all three offsets.
 #[derive(Clone, Copy)]
 struct Span {
-    at: usize,
-    name: usize,
-    value: usize,
+    start: u32,
+    name_end: u32,
+    end: u32,
 }
+
+const _: () = assert!(crate::MAX_SIGNED_BODY <= u32::MAX as u64);
 
 /// The name and value `span` locates in `decoded`.
 fn param(decoded: &[u8], span: Span) -> (&[u8], &[u8]) {
-    let name_end = span.at + span.name;
+    let name_end = span.name_end as usize;
     (
-        &decoded[span.at..name_end],
-        &decoded[name_end..name_end + span.value],
+        &decoded[span.start as usize..name_end],
+        &decoded[name_end..span.end as usize],
     )
 }
 
@@ -191,7 +193,6 @@ fn twilio_message(
     if count > MAX_FORM_PAIRS {
         return Err("too-many-form-pairs");
     }
-    let query = url.query.map_or(0, |query| query.len() + 1);
     let Scratch {
         message,
         decoded,
@@ -200,13 +201,6 @@ fn twilio_message(
     message.clear();
     decoded.clear();
     spans.clear();
-    message.reserve(room + url.path.len() + query + body.len());
-    message.resize(room, 0);
-    message.extend_from_slice(url.path);
-    if let Some(query) = url.query {
-        message.push(b'?');
-        message.extend_from_slice(query);
-    }
     for piece in pieces() {
         let (name, value) = match piece.iter().position(|b| *b == b'=') {
             Some(at) => (&piece[..at], &piece[at + 1..]),
@@ -216,24 +210,36 @@ fn twilio_message(
         if !form_decode(name, decoded) {
             return Err("bad-form-body");
         }
-        let name = decoded.len() - at;
+        let name_end = decoded.len();
         if !form_decode(value, decoded) {
             return Err("bad-form-body");
         }
-        let span = Span {
-            at,
-            name,
-            value: decoded.len() - at - name,
-        };
-        match spans.binary_search_by(|have| param(decoded, *have).cmp(&param(decoded, span))) {
+        let end = decoded.len();
+        let pair = (&decoded[at..name_end], &decoded[name_end..end]);
+        match spans.binary_search_by(|have| param(decoded, *have).cmp(&pair)) {
             Ok(_) => decoded.truncate(at),
-            Err(place) => spans.insert(place, span),
+            Err(place) => spans.insert(
+                place,
+                Span {
+                    start: at as u32,
+                    name_end: name_end as u32,
+                    end: end as u32,
+                },
+            ),
         }
     }
+    // Only distinct, decoded pairs remain in `decoded`, so its length is exactly the
+    // form portion of the signed message. Reserve after validation using that length.
+    let query = url.query.map_or(0, |query| query.len() + 1);
+    message.reserve(room + url.path.len() + query + decoded.len());
+    message.resize(room, 0);
+    message.extend_from_slice(url.path);
+    if let Some(query) = url.query {
+        message.push(b'?');
+        message.extend_from_slice(query);
+    }
     for span in &*spans {
-        let (name, value) = param(decoded, *span);
-        message.extend_from_slice(name);
-        message.extend_from_slice(value);
+        message.extend_from_slice(&decoded[span.start as usize..span.end as usize]);
     }
     Ok(())
 }
