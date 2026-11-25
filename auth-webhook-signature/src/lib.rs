@@ -436,7 +436,8 @@ impl WebhookSignature {
                 if over_bound {
                     return Err(BODY_OVER_BOUND);
                 }
-                let signed = self.twilio(h, req, presented)?;
+                let mut signed = Digest::empty();
+                self.twilio(h, req, presented, &mut signed)?;
                 Ok(twilio_replay(signed.as_slice()))
             }
             Variant::StandardWebhooks => {
@@ -502,16 +503,26 @@ impl WebhookSignature {
             .clamp(1, MAX_REPLAY_TTL_S);
         let key = match replay_key(ts, message.id) {
             Some(key) => key,
-            None => digest_replay_key(ts, h.digest(Hash::Sha256, message.id)?.as_slice()),
+            None => {
+                let mut id = Digest::empty();
+                h.digest_into(Hash::Sha256, message.id, &mut id)?;
+                digest_replay_key(ts, id.as_slice())
+            }
         };
         Ok(Replay { key, ttl_s })
     }
 
     /// Twilio: a GET or HEAD signs the URL; a POST whose URL carries `bodySHA256` signs the URL and binds
     /// the body by that digest; any other POST signs the URL plus its form parameters, at most
-    /// [`signature::MAX_FORM_PAIRS`] of them. A match answers the SHA-256 of the signed message under
+    /// [`signature::MAX_FORM_PAIRS`] of them. A match writes the SHA-256 of the signed message under
     /// the configured origin ([`signature::twilio_verify`]), which the replay claim keys on.
-    fn twilio(&self, h: &Host, req: &AuthReq<'_>, presented: &[u8]) -> Result<Digest, Refused> {
+    fn twilio(
+        &self,
+        h: &Host,
+        req: &AuthReq<'_>,
+        presented: &[u8],
+        out: &mut Digest,
+    ) -> Result<(), Refused> {
         let (method, body) = (req.method.get(), req.body.get());
         let query = req.query.get().as_bytes();
         let url = signature::Url {
@@ -547,6 +558,7 @@ impl WebhookSignature {
             form,
             presented,
             &mut scratch,
+            out,
         );
         if scratch.keepable() {
             let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);

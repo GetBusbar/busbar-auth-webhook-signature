@@ -4,7 +4,7 @@
 //! THE SIGNATURES THEMSELVES: what each variant signs, and the constant-time check of a presented
 //! signature against it. No settings and no I/O. The MACs are the host's (`HostExt::hmac`, IF §5.2:
 //! HMAC-SHA1 for `twilio`, HMAC-SHA256 for `standard-webhooks`), every tag compared with the host
-//! `Digest::ct_eq`. The Standard Webhooks message is handed to the host as parts (`HostExt::hmac_parts`,
+//! `Digest::ct_eq`. The Standard Webhooks message is handed to the host as parts (`HostExt::hmac_parts_into`,
 //! core 3.0), so the body is MACed where it lies and never copied. The Twilio message is not a
 //! concatenation of request bytes (its parameters are decoded, sorted and deduplicated), so it is built
 //! once in scratch buffers that hold request data. Each verifier instance can retain up to 64
@@ -263,8 +263,8 @@ fn under<'m>(message: &'m mut [u8], room: usize, origin: &[u8]) -> &'m [u8] {
 /// computed over the one message buffer and both are compared when an alternate exists, whichever
 /// matches.
 ///
-/// A match answers the SHA-256 of the signed message under the configured origin: the one name of
-/// this signed request whichever origin spelling it was signed with, which its replay claim keys on.
+/// A match writes the SHA-256 of the signed message under the configured origin into `out`: the one name
+/// of this signed request whichever origin spelling it was signed with, which its replay claim keys on.
 ///
 /// # Errors
 /// The reason word of a form body or signature that is refused, or the host's crypto failing.
@@ -276,7 +276,8 @@ pub(crate) fn twilio_verify(
     form: Option<&[u8]>,
     presented: &[u8],
     scratch: &mut Scratch,
-) -> Result<Digest, Refused> {
+    out: &mut Digest,
+) -> Result<(), Refused> {
     const MISMATCH: Refused = Refused::Reject("twilio-mismatch");
     decode_form(form.unwrap_or_default(), scratch).map_err(Refused::Reject)?;
     let Some(tag) = Tag::decode(presented.trim_ascii()) else {
@@ -288,15 +289,18 @@ pub(crate) fn twilio_verify(
         .max(alternate_origin.map_or(0, <[u8]>::len));
     let message = twilio_message(room, url, scratch);
     let mut matched = false;
+    let mut mac = Digest::empty();
     for origin in [Some(url.origin), alternate_origin].into_iter().flatten() {
         let signed = under(message, room, origin);
-        matched |= h.hmac(Hash::Sha1, key, signed)?.ct_eq(tag.bytes());
+        h.hmac_into(Hash::Sha1, key, signed, &mut mac)?;
+        matched |= mac.ct_eq(tag.bytes());
     }
     if !matched {
         return Err(MISMATCH);
     }
     let signed = under(message, room, url.origin);
-    Ok(h.digest(Hash::Sha256, signed)?)
+    h.digest_into(Hash::Sha256, signed, out)?;
+    Ok(())
 }
 
 /// The value of query parameter `name` in `query` (raw, not decoded); `None` = absent.
@@ -318,7 +322,8 @@ pub(crate) fn body_sha256_matches(
     body: &[u8],
     expected_hex: &[u8],
 ) -> Result<bool, CryptoErr> {
-    let digest = h.digest(Hash::Sha256, body)?;
+    let mut digest = Digest::empty();
+    h.digest_into(Hash::Sha256, body, &mut digest)?;
     Ok(expected_hex.len() == 64
         && digest
             .as_slice()
@@ -352,7 +357,7 @@ fn parse_timestamp(digits: &[u8]) -> Option<u64> {
 }
 
 /// The Standard Webhooks signed message, `id.timestamp.body`, as the five parts the host MACs in order
-/// (`HostExt::hmac_parts`, core 3.0): nothing is allocated and no byte of the body is copied.
+/// (`HostExt::hmac_parts_into`, core 3.0): nothing is allocated and no byte of the body is copied.
 fn standard_parts<'a>(id: &'a [u8], timestamp: &'a [u8], body: &'a [u8]) -> [&'a [u8]; 5] {
     [id, b".", timestamp, b".", body]
 }
@@ -404,7 +409,8 @@ pub(crate) fn standard_webhooks_verify(
 ) -> Result<u64, Refused> {
     let (timestamp, ts) = message.validate_metadata(now, tolerance_secs)?;
     let signed = standard_parts(message.id, timestamp, message.body);
-    let expected = h.hmac_parts(Hash::Sha256, key, &signed)?;
+    let mut expected = Digest::empty();
+    h.hmac_parts_into(Hash::Sha256, key, &signed, &mut expected)?;
     let matched = message
         .signatures
         .trim_ascii()
