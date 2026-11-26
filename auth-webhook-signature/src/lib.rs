@@ -436,8 +436,7 @@ impl WebhookSignature {
                 if over_bound {
                     return Err(BODY_OVER_BOUND);
                 }
-                let mut signed = Digest::empty();
-                self.twilio(h, req, presented, &mut signed)?;
+                let signed = self.twilio(h, req, presented)?;
                 Ok(twilio_replay(signed.as_slice()))
             }
             Variant::StandardWebhooks => {
@@ -514,15 +513,9 @@ impl WebhookSignature {
 
     /// Twilio: a GET or HEAD signs the URL; a POST whose URL carries `bodySHA256` signs the URL and binds
     /// the body by that digest; any other POST signs the URL plus its form parameters, at most
-    /// [`signature::MAX_FORM_PAIRS`] of them. A match writes the SHA-256 of the signed message under
+    /// [`signature::MAX_FORM_PAIRS`] of them. A match returns the SHA-256 of the signed message under
     /// the configured origin ([`signature::twilio_verify`]), which the replay claim keys on.
-    fn twilio(
-        &self,
-        h: &Host,
-        req: &AuthReq<'_>,
-        presented: &[u8],
-        out: &mut Digest,
-    ) -> Result<(), Refused> {
+    fn twilio(&self, h: &Host, req: &AuthReq<'_>, presented: &[u8]) -> Result<Digest, Refused> {
         let (method, body) = (req.method.get(), req.body.get());
         let query = req.query.get().as_bytes();
         let url = signature::Url {
@@ -558,7 +551,6 @@ impl WebhookSignature {
             form,
             presented,
             &mut scratch,
-            out,
         );
         if scratch.keepable() {
             let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
