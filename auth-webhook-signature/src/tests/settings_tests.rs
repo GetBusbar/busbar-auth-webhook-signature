@@ -1,6 +1,6 @@
 //! The settings document, the signing-secret shapes and the origin's default-port toggle: the parts of
 //! the plugin that need no host. What the signatures do over a request is the SDK auth suite's
-//! (`auth-webhook-signature-plugin/tests/suite.rs`).
+//! (`testing/conformance/cases.toml`).
 
 use super::*;
 

@@ -65,6 +65,176 @@ code = "R_CONFIG"
 [open.needs]
 secrets = [{ pointer = "/signing_secret", value = { hex = "ff fe" } }]
 
+# The settings the schema and the parser take or refuse (core judges them: the former schema-vs-parser unit matrix).
+
+[[open]]
+name = "standard-webhooks null members are absent"
+settings = '{"variant":"standard-webhooks","origin":null,"tolerance_secs":null,"subject":null,"signing_secret":{"env":"X"}}'
+expect = "ok"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[open]]
+name = "zero tolerance, blank subject"
+settings = '{"variant":"standard-webhooks","tolerance_secs":0,"subject":" ","signing_secret":{"env":"X"}}'
+expect = "ok"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[open]]
+name = "twilio origin with an IPv6 host and its default port"
+settings = '{"variant":"twilio","origin":"https://[::1]:443","signing_secret":{"env":"X"}}'
+expect = "ok"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+[[open]]
+name = "twilio origin with userinfo"
+settings = '{"variant":"twilio","origin":"https://userinfo@host","signing_secret":{"env":"X"}}'
+expect = "ok"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+[[open]]
+name = "standard-webhooks takes no origin"
+settings = '{"variant":"standard-webhooks","origin":"https://edge.example","signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "twilio requires an origin"
+settings = '{"variant":"twilio","signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "twilio origin null is no origin"
+settings = '{"variant":"twilio","origin":null,"signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "twilio takes no tolerance"
+settings = '{"variant":"twilio","origin":"https://host","tolerance_secs":0,"signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "an empty subject"
+settings = '{"variant":"standard-webhooks","subject":"","signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "an unknown variant"
+settings = '{"variant":"unknown","signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "no variant"
+settings = '{"signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "no signing secret"
+settings = '{"variant":"standard-webhooks"}'
+expect = "refused"
+
+[[open]]
+name = "settings that are an array"
+settings = '[]'
+expect = "refused"
+
+[[open]]
+name = "twilio origin https://host/ is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://host/","signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "twilio origin https://host?query is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://host?query","signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "twilio origin https://host#fragment is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://host#fragment","signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "twilio origin https://host: is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://host:","signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "twilio origin https://host:abc is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://host:abc","signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "twilio origin https://[] is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://[]","signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "twilio origin https://[::1]extra is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://[::1]extra","signing_secret":{"env":"X"}}'
+expect = "refused"
+
+[[open]]
+name = "tolerance_secs 1.0 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":1.0}'
+expect = "refused"
+
+[[open]]
+name = "tolerance_secs 1e0 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":1e0}'
+expect = "refused"
+
+[[open]]
+name = "tolerance_secs 1E+0 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":1E+0}'
+expect = "refused"
+
+[[open]]
+name = "tolerance_secs -1 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":-1}'
+expect = "refused"
+
+[[open]]
+name = "tolerance_secs -0 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":-0}'
+expect = "refused"
+
+[[open]]
+name = "tolerance_secs -0.0 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":-0.0}'
+expect = "refused"
+
+[[open]]
+name = "tolerance_secs 0e0 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":0e0}'
+expect = "refused"
+
+[[open]]
+name = "tolerance_secs 18446744073709551616 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":18446744073709551616}'
+expect = "refused"
+
+[[open]]
+name = "signing_secret 1 is no reference"
+settings = '{"variant":"standard-webhooks","signing_secret":1}'
+expect = "refused"
+
+[[open]]
+name = "signing_secret true is no reference"
+settings = '{"variant":"standard-webhooks","signing_secret":true}'
+expect = "refused"
+
+[[open]]
+name = "signing_secret ["secret"] is no reference"
+settings = '{"variant":"standard-webhooks","signing_secret":["secret"]}'
+expect = "refused"
+
+[[open]]
+name = "signing_secret {} is no reference"
+settings = '{"variant":"standard-webhooks","signing_secret":{}}'
+expect = "refused"
+
 [[auth]]
 name = "twilio requests are identified or refused"
 settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }

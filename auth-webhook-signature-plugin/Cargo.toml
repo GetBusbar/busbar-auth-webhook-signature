@@ -29,3 +29,8 @@ busbar-auth-webhook-signature = { path = "../auth-webhook-signature" }
 # `export!` is busbar-ffi's, re-exported by the SDK: the cdylib's only busbar edge besides the logic crate.
 busbar-plugin-sdk = { workspace = true }
 
+[dev-dependencies]
+# Host-driven tests the conformance cases cannot state, pending the owner ruling.
+busbar-plugin-test = { workspace = true }
+ring = { workspace = true }
+base64 = { workspace = true }

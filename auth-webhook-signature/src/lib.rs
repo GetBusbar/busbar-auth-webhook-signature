@@ -59,20 +59,22 @@ mod settings_json;
 
 use std::sync::{Mutex, PoisonError};
 
-use busbar_plugin_sdk::auth::{self, AuthReq};
-use busbar_plugin_sdk::fail::{refused, Fail};
-use busbar_plugin_sdk::host::{level, Digest, Hash, Host, HostExt};
-use busbar_plugin_sdk::need::{need, ChainBytes, SecretHandle};
-use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_sdk::records::{core_cfg, settled, tag, Full, Out, Writer};
-use busbar_plugin_sdk::secure::SecureVec;
-use busbar_plugin_sdk::Auth;
+use busbar_plugin_sdk::{
+    auth::{self, AuthReq},
+    fail::{refused, Fail},
+    host::{level, Digest, Hash, Host, HostExt},
+    need::{need, ChainBytes, SecretHandle},
+    plugin::{Describe, Endpoints, Open},
+    records::{core_cfg, settled, tag, Full, Out, Writer},
+    secure::SecureVec,
+    Auth,
+};
 
 use signature::{hex_pair, Refused};
 
 #[cfg(test)]
-#[path = "settings_schema_tests.rs"]
-mod settings_schema_tests;
+#[path = "tests/schema_tests.rs"]
+mod schema_tests;
 
 #[cfg(test)]
 #[path = "tests/settings_tests.rs"]
@@ -111,6 +113,12 @@ pub(crate) const DEFAULT_TOLERANCE_SECS: u64 = 300;
 /// one over anyway. One MiB: a webhook is an event notice, and no sender this image verifies sends
 /// one near it.
 pub(crate) const MAX_SIGNED_BODY: u64 = 1_048_576;
+
+/// Whether a body is longer than the bound this image states (`D_BODY_MAX`): never verified, whatever its
+/// signature.
+fn exceeds_stated_bound(len: usize) -> bool {
+    !u64::try_from(len).is_ok_and(|len| len <= MAX_SIGNED_BODY)
+}
 
 /// The most idle verification buffer sets a verifier keeps: past it, a set is dropped when its call ends.
 const MAX_SPARE: usize = 64;
@@ -421,7 +429,7 @@ impl WebhookSignature {
         // said to cover is never verified, whatever its signature. Judged only for a request that
         // is this variant's (its header is present), so another instance's request stays NOT_MINE.
         let body = req.body.get();
-        let over_bound = !u64::try_from(body.len()).is_ok_and(|len| len <= MAX_SIGNED_BODY);
+        let over_bound = exceeds_stated_bound(body.len());
         match self.variant {
             Variant::Twilio => {
                 let presented = headers

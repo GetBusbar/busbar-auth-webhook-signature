@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use super::{auth, Fail, Refused};
+use super::{auth, exceeds_stated_bound, Fail, Refused, MAX_SIGNED_BODY};
 
 #[test]
 fn rejection_keeps_the_operator_reason() {
@@ -12,9 +12,12 @@ fn rejection_keeps_the_operator_reason() {
     assert_eq!(failure.text(), reason);
 }
 
-/// The stated `D_BODY_MAX` is one mebibyte (was checked through the harness as `body_max()`; the describe item
-/// itself is also a case in `testing/conformance/cases.toml`).
+/// The image states one MiB (`D_BODY_MAX`, checked in the conformance cases); a body of exactly that
+/// size is verified and one byte more is not, whatever its signature.
 #[test]
-fn the_stated_body_bound_is_one_mebibyte() {
-    assert_eq!(crate::MAX_SIGNED_BODY, 1_048_576);
+fn a_body_over_the_stated_bound_is_never_verified() {
+    assert_eq!(MAX_SIGNED_BODY, 1_048_576);
+    assert!(!exceeds_stated_bound(0));
+    assert!(!exceeds_stated_bound(1_048_576));
+    assert!(exceeds_stated_bound(1_048_577));
 }

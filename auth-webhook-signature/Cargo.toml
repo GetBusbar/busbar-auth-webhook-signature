@@ -27,8 +27,6 @@ base64 = { workspace = true }
 sonic-rs = { workspace = true }
 
 [dev-dependencies]
-# Schema validation in tests, through testing/settings/integer_token.rs only (no test names serde_json).
-jsonschema = { workspace = true }
 # The independent reference the form decoder is checked against: `form_urlencoded`'s parse, behind a
 # strict-escape and UTF-8 check that decodes with `percent-encoding` (the crate it is built on).
 form_urlencoded = { workspace = true }
