@@ -332,8 +332,8 @@ impl ReplayKey {
     fn push_hex(&mut self, bytes: &[u8]) -> Option<()> {
         let end = self.len.checked_add(bytes.len().checked_mul(2)?)?;
         let tail = self.bytes.get_mut(self.len..end)?;
-        for (pair, &byte) in tail.chunks_exact_mut(2).zip(bytes) {
-            pair.copy_from_slice(&hex_pair(byte));
+        for (pair, &byte) in tail.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+            *pair = hex_pair(byte);
         }
         self.len = end;
         Some(())
@@ -563,8 +563,7 @@ impl WebhookSignature {
             &self.key,
             &url,
             alt_origin,
-            form,
-            presented,
+            signature::Sent { form, presented },
             &mut scratch,
             out,
         );
