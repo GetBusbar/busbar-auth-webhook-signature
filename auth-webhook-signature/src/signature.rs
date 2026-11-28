@@ -263,7 +263,7 @@ fn under<'m>(message: &'m mut [u8], room: usize, origin: &[u8]) -> &'m [u8] {
 /// computed over the one message buffer and both are compared when an alternate exists, whichever
 /// matches.
 ///
-/// A match writes the SHA-256 of the signed message under the configured origin into `out`: the one name
+/// A match returns the SHA-256 of the signed message under the configured origin: the one name
 /// of this signed request whichever origin spelling it was signed with, which its replay claim keys on.
 ///
 /// # Errors
@@ -276,8 +276,7 @@ pub(crate) fn twilio_verify(
     form: Option<&[u8]>,
     presented: &[u8],
     scratch: &mut Scratch,
-    out: &mut Digest,
-) -> Result<(), Refused> {
+) -> Result<Digest, Refused> {
     const MISMATCH: Refused = Refused::Reject("twilio-mismatch");
     decode_form(form.unwrap_or_default(), scratch).map_err(Refused::Reject)?;
     let Some(tag) = Tag::decode(presented.trim_ascii()) else {
@@ -299,8 +298,9 @@ pub(crate) fn twilio_verify(
         return Err(MISMATCH);
     }
     let signed = under(message, room, url.origin);
-    h.digest_into(Hash::Sha256, signed, out)?;
-    Ok(())
+    let mut digest = Digest::empty();
+    h.digest_into(Hash::Sha256, signed, &mut digest)?;
+    Ok(digest)
 }
 
 /// The value of query parameter `name` in `query` (raw, not decoded); `None` = absent.
