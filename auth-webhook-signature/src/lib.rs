@@ -59,14 +59,14 @@ mod settings_json;
 
 use std::sync::{Mutex, PoisonError};
 
-use busbar_plugin_abi::auth::{self, AuthReq};
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::{level, Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::need::{need, ChainBytes, SecretHandle};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{core_cfg, settled, tag, Full, Out, Writer};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::Auth;
+use busbar_plugin_sdk::auth::{self, AuthReq};
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::host::{level, Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::need::{need, ChainBytes, SecretHandle};
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{core_cfg, settled, tag, Full, Out, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::Auth;
 
 use signature::{hex_pair, Refused};
 
@@ -709,4 +709,4 @@ impl Auth for WebhookSignature {
     }
 }
 
-busbar_plugin_abi::plugin!(Auth, WebhookSignature, former_names: "webhook-signature");
+busbar_plugin_sdk::plugin!(Auth, WebhookSignature, former_names: "webhook-signature");

@@ -12,8 +12,8 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// Lower-case hex digits.
 const HEX: &[u8; 16] = b"0123456789abcdef";

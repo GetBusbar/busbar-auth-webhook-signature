@@ -18,7 +18,7 @@
 
 use sonic_rs::{JsonType, JsonValueTrait, LazyValue};
 
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 use crate::{Secret, Settings, Variant};
 
