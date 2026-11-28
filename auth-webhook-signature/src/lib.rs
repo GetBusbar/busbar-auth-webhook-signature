@@ -563,7 +563,7 @@ impl WebhookSignature {
             &self.key,
             &url,
             alt_origin,
-            signature::Sent { form, presented },
+            &signature::Sent { form, presented },
             &mut scratch,
             out,
         );

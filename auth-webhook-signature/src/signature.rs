@@ -259,6 +259,7 @@ fn under<'m>(message: &'m mut [u8], room: usize, origin: &[u8]) -> &'m [u8] {
 
 /// What a twilio request carries besides its URL: the raw form body of a form POST, and the presented
 /// signature.
+#[derive(Clone, Copy)]
 pub(crate) struct Sent<'a> {
     /// The form body; `None` = the request is not a form POST.
     pub form: Option<&'a [u8]>,
@@ -282,12 +283,12 @@ pub(crate) fn twilio_verify(
     key: &[u8],
     url: &Url<'_>,
     alternate_origin: Option<&[u8]>,
-    sent: Sent<'_>,
+    sent: &Sent<'_>,
     scratch: &mut Scratch,
     out: &mut Digest,
 ) -> Result<(), Refused> {
     const MISMATCH: Refused = Refused::Reject("twilio-mismatch");
-    let Sent { form, presented } = sent;
+    let Sent { form, presented } = *sent;
     decode_form(form.unwrap_or_default(), scratch).map_err(Refused::Reject)?;
     let Some(tag) = Tag::decode(presented.trim_ascii()) else {
         return Err(MISMATCH);
