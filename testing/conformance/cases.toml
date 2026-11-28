@@ -8,8 +8,13 @@ kind = "auth"
 [image]
 former_names = ["webhook-signature"]
 
+# R131: no `unsafe` and no raw back door in test-reachable code (was tests/abi_scan.rs).
+[source]
+dir = "../.."
+
 [describe]
 name = "busbar-auth-webhook-signature"
+absent_items = [0x0180]
 
 # D_BODY_MAX: the most body bytes a signature covers (1 MiB, native-endian u64); D_CARRIER: the credential headers.
 [[describe.items]]
@@ -18,6 +23,17 @@ body = { hex = "00 00 10 00 00 00 00 00" }
 
 [[describe.items]]
 tag = 391
+
+# the describe states no retired D_CRED_HEADER item
+
+[[open]]
+name = "the image states its credential headers as D_CARRIER only"
+settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+call = "open"
+expect = "ok"
+port = { cred_headers = ["x-twilio-signature", "webhook-signature"] }
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
 
 [[open]]
 name = "a twilio settings bag opens"
