@@ -29,3 +29,7 @@ busbar-auth-webhook-signature = { path = "../auth-webhook-signature" }
 # `export!` is busbar-ffi's, re-exported by the SDK: the cdylib's only busbar edge besides the logic crate.
 busbar-plugin-sdk = { workspace = true }
 
+
+[dev-dependencies]
+# The wire golden recorder (tests/golden) drives this image through its real entries over the SDK host side.
+busbar-auth-webhook-signature = { path = "../auth-webhook-signature", features = ["golden"] }

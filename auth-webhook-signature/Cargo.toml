@@ -20,6 +20,11 @@ crate-type = ["rlib"]
 # and the Standard Webhooks key. The MACs and digests are the host's (`HostExt`), so no crypto crate;
 # the twilio form body is decoded by the crate's own strict pass. Every version is the workspace
 # table's (busbar's at the pin).
+[features]
+# Test-only (`[workspace.metadata.busbar] test-only-features`): the SDK host side the plugin crate's wire golden
+# recorder drives this image over. Never in a release build.
+golden = ["busbar-plugin-sdk/host"]
+
 [dependencies]
 busbar-plugin-sdk = { workspace = true }
 base64 = { workspace = true }
