@@ -12,7 +12,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt};
 use busbar_plugin_sdk::secure::SecureVec;
 
 /// Lower-case hex digits.
@@ -279,7 +279,7 @@ pub(crate) struct Sent<'a> {
 /// # Errors
 /// The reason word of a form body or signature that is refused, or the host's crypto failing.
 pub(crate) fn twilio_verify(
-    h: &Host,
+    h: &impl HostExt,
     key: &[u8],
     url: &Url<'_>,
     alternate_origin: Option<&[u8]>,
@@ -328,7 +328,7 @@ pub(crate) fn query_param<'q>(query: &'q [u8], name: &[u8]) -> Option<&'q [u8]> 
 /// # Errors
 /// The host's crypto failed.
 pub(crate) fn body_sha256_matches(
-    h: &Host,
+    h: &impl HostExt,
     body: &[u8],
     expected_hex: &[u8],
 ) -> Result<bool, CryptoErr> {
@@ -411,7 +411,7 @@ impl Message<'_> {
 /// The reason word (invalid identifier, malformed timestamp, timestamp outside the tolerance, or no
 /// matching `v1` entry), or the host's crypto failing.
 pub(crate) fn standard_webhooks_verify(
-    h: &Host,
+    h: &impl HostExt,
     key: &[u8],
     message: &Message<'_>,
     now: u64,
