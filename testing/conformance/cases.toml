@@ -242,7 +242,7 @@ settings = '{"variant":"standard-webhooks","signing_secret":true}'
 expect = "refused"
 
 [[open]]
-name = "signing_secret ["secret"] is no reference"
+name = 'signing_secret ["secret"] is no reference'
 settings = '{"variant":"standard-webhooks","signing_secret":["secret"]}'
 expect = "refused"
 
