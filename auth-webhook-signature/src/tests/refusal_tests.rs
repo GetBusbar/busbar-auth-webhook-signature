@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use super::{auth, exceeds_stated_bound, Fail, Refused, MAX_SIGNED_BODY};
+use busbar_plugin_sdk::auth;
+
+use super::{exceeds_stated_bound, Fail, Refused, MAX_SIGNED_BODY};
 
 #[test]
 fn rejection_keeps_the_operator_reason() {

@@ -24,17 +24,21 @@ fn b64(bytes: &[u8]) -> Vec<u8> {
     b64_encode(bytes).into_bytes()
 }
 
-fn call<'a>(method: &'a str, headers: &'a [(&'a str, &'a [u8])], body: &'a [u8]) -> AuthCall<'a> {
-    AuthCall::Verify {
-        method,
-        path: "/hook",
-        authority: "edge.example",
-        headers,
-        body,
-        issued: b"",
-        flags: 0,
-        now_s: NOW,
-    }
+/// A verify call. A macro, not a fn: the header slice literal stays a field of the struct literal in the
+/// `let calls = [...]` initializer, so its temporary lives as long as `calls`.
+macro_rules! call {
+    ($method:expr, $headers:expr, $body:expr $(,)?) => {
+        AuthCall::Verify {
+            method: $method,
+            path: "/hook",
+            authority: "edge.example",
+            headers: $headers,
+            body: $body,
+            issued: b"",
+            flags: 0,
+            now_s: NOW,
+        }
+    };
 }
 
 /// A Standard Webhooks signature header over `id`, `ts` and `body`, keyed by the one-byte key `k`.
@@ -50,18 +54,18 @@ fn twilio(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
     let wrong = sig(b"https://hooks.example/other");
     let big = vec![b'a'; 1_048_577];
     let calls = [
-        call("GET", &[("x-twilio-signature", &get)], b""),
-        call("get", &[("X-Twilio-Signature", &get)], b""),
-        call("HEAD", &[("x-twilio-signature", &get)], b""),
-        call("GET", &[("x-twilio-signature", &get)], b"a=1"),
-        call("POST", &[("x-twilio-signature", &post)], b"b=2&a=1"),
-        call("POST", &[("x-twilio-signature", &post)], b"b=2&a=%zz"),
-        call("POST", &[("x-twilio-signature", &post)], b"b=2&a=1&c"),
-        call("GET", &[("x-twilio-signature", &wrong)], b""),
-        call("GET", &[("x-twilio-signature", b"!!notbase64")], b""),
-        call("GET", &[], b""),
-        call("GET", &[("webhook-id", b"x")], b""),
-        call("POST", &[("x-twilio-signature", &post)], &big),
+        call!("GET", &[("x-twilio-signature", &get)], b""),
+        call!("get", &[("X-Twilio-Signature", &get)], b""),
+        call!("HEAD", &[("x-twilio-signature", &get)], b""),
+        call!("GET", &[("x-twilio-signature", &get)], b"a=1"),
+        call!("POST", &[("x-twilio-signature", &post)], b"b=2&a=1"),
+        call!("POST", &[("x-twilio-signature", &post)], b"b=2&a=%zz"),
+        call!("POST", &[("x-twilio-signature", &post)], b"b=2&a=1&c"),
+        call!("GET", &[("x-twilio-signature", &wrong)], b""),
+        call!("GET", &[("x-twilio-signature", b"!!notbase64")], b""),
+        call!("GET", &[], b""),
+        call!("GET", &[("webhook-id", b"x")], b""),
+        call!("POST", &[("x-twilio-signature", &post)], &big),
     ];
     golden::auth(
         &busbar_auth_webhook_signature::PLUGIN,
@@ -88,7 +92,7 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
     let big = vec![b'a'; 1_048_577];
     let t = ts.as_bytes();
     let calls = [
-        call(
+        call!(
             "POST",
             &[
                 ("webhook-id", b"msg_1"),
@@ -97,7 +101,7 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
             ],
             body,
         ),
-        call(
+        call!(
             "POST",
             &[
                 ("Webhook-Signature", &good),
@@ -106,7 +110,7 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
             ],
             body,
         ),
-        call(
+        call!(
             "POST",
             &[
                 ("webhook-id", b"msg_1"),
@@ -115,7 +119,7 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
             ],
             body,
         ),
-        call(
+        call!(
             "POST",
             &[
                 ("webhook-id", &raw_id),
@@ -124,7 +128,7 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
             ],
             body,
         ),
-        call(
+        call!(
             "POST",
             &[
                 ("webhook-id", &long_id),
@@ -133,7 +137,7 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
             ],
             body,
         ),
-        call(
+        call!(
             "POST",
             &[
                 ("webhook-id", b"msg_1"),
@@ -142,7 +146,7 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
             ],
             body,
         ),
-        call(
+        call!(
             "POST",
             &[
                 ("webhook-id", b"msg_1"),
@@ -151,7 +155,7 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
             ],
             body,
         ),
-        call(
+        call!(
             "POST",
             &[
                 ("webhook-id", b"a.b"),
@@ -160,7 +164,7 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
             ],
             body,
         ),
-        call(
+        call!(
             "POST",
             &[
                 ("webhook-id", b"msg_1"),
@@ -169,7 +173,7 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
             ],
             body,
         ),
-        call(
+        call!(
             "POST",
             &[
                 ("webhook-id", b"msg_1"),
@@ -178,13 +182,13 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
             ],
             body,
         ),
-        call(
+        call!(
             "POST",
             &[("webhook-id", b"msg_1"), ("webhook-signature", &good)],
             body,
         ),
-        call("POST", &[], body),
-        call(
+        call!("POST", &[], body),
+        call!(
             "POST",
             &[
                 ("webhook-id", b"msg_1"),
@@ -242,26 +246,6 @@ fn the_wire_is_the_recorded_golden() {
         wire == include_str!("wire_golden.txt"),
         "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
     );
-}
-
-/// Standard base64 with padding.
-fn b64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// Standard base64 with padding.
