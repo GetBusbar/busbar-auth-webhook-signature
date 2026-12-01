@@ -90,7 +90,7 @@ const MAX_OUT: usize = 16 << 20;
 const SLOT: u32 = 1;
 
 /// A method's entry index (its slot), as core's guard records it.
-fn method(slot: usize) -> u8 {
+fn entry_of(slot: usize) -> u8 {
     u8::try_from(slot).expect("a method slot below 56")
 }
 
@@ -245,7 +245,7 @@ pub fn auth(
         cross(
             &mut log,
             &format!("verify.{n}"),
-            method(aw::slot::verify),
+            entry_of(aw::slot::verify),
             |lease| aw::pack::verify(0, &req, |c| inst.call(aw::slot::verify, c, lease)),
         );
     }
