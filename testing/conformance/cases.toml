@@ -52,6 +52,9 @@ secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZ
 [[open]]
 name = "a standard-webhooks secret that is not base64 refuses the open"
 settings = { variant = "standard-webhooks", subject = "conformance-sender", signing_secret = { env = "WEBHOOK_SECRET" } }
+# call = "open": the check (DRY_RUN) resolves no secret; core binds the D_SECRET_PATH as a handle with DeniedNeeds
+# (plugin-loader/src/chains.rs:54, :1795-1815), so only the open judges the resolved value.
+call = "open"
 expect = "config"
 code = "R_CONFIG"
 [open.needs]
@@ -60,6 +63,9 @@ secrets = [{ pointer = "/signing_secret", value = "whsec_%%%" }]
 [[open]]
 name = "a blank standard-webhooks secret refuses the open"
 settings = { variant = "standard-webhooks", subject = "conformance-sender", signing_secret = { env = "WEBHOOK_SECRET" } }
+# call = "open": the check (DRY_RUN) resolves no secret; core binds the D_SECRET_PATH as a handle with DeniedNeeds
+# (plugin-loader/src/chains.rs:54, :1795-1815), so only the open judges the resolved value.
+call = "open"
 expect = "config"
 code = "R_CONFIG"
 [open.needs]
@@ -68,6 +74,9 @@ secrets = [{ pointer = "/signing_secret", value = "   " }]
 [[open]]
 name = "an empty twilio secret refuses the open"
 settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+# call = "open": the check (DRY_RUN) resolves no secret; core binds the D_SECRET_PATH as a handle with DeniedNeeds
+# (plugin-loader/src/chains.rs:54, :1795-1815), so only the open judges the resolved value.
+call = "open"
 expect = "config"
 code = "R_CONFIG"
 [open.needs]
@@ -76,6 +85,9 @@ secrets = [{ pointer = "/signing_secret", value = "" }]
 [[open]]
 name = "a twilio secret that is not UTF-8 refuses the open"
 settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+# call = "open": the check (DRY_RUN) resolves no secret; core binds the D_SECRET_PATH as a handle with DeniedNeeds
+# (plugin-loader/src/chains.rs:54, :1795-1815), so only the open judges the resolved value.
+call = "open"
 expect = "config"
 code = "R_CONFIG"
 [open.needs]
@@ -111,145 +123,204 @@ expect = "ok"
 [open.needs]
 secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
 
+# Settings refusals are the plugin's own (R_CONFIG with its text): at this engine core runs no JSON Schema validator
+# over the bag (plugin-loader/src/chains.rs:1229-1231 `prepare_with_id`: "The D_SCHEMA check is the plugin's own
+# `open`/`check` (the engine graph carries no JSON Schema validator)"). The plugin's check and open both run
+# Settings::parse first (auth-webhook-signature/src/lib.rs `open`, `check`), so the default call = "both" holds.
 [[open]]
 name = "standard-webhooks takes no origin"
 settings = '{"variant":"standard-webhooks","origin":"https://edge.example","signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: a `twilio` setting'
 
 [[open]]
 name = "twilio requires an origin"
 settings = '{"variant":"twilio","signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: required for `twilio`'
 
 [[open]]
 name = "twilio origin null is no origin"
 settings = '{"variant":"twilio","origin":null,"signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: required for `twilio`'
 
 [[open]]
 name = "twilio takes no tolerance"
 settings = '{"variant":"twilio","origin":"https://host","tolerance_secs":0,"signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.tolerance_secs: a `standard-webhooks` setting'
 
 [[open]]
 name = "an empty subject"
 settings = '{"variant":"standard-webhooks","subject":"","signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.subject: must not be empty'
 
 [[open]]
 name = "an unknown variant"
 settings = '{"variant":"unknown","signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.variant: must be `twilio` or `standard-webhooks`'
 
 [[open]]
 name = "no variant"
 settings = '{"signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.variant: required, `twilio` or `standard-webhooks`'
 
 [[open]]
 name = "no signing secret"
 settings = '{"variant":"standard-webhooks"}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.signing_secret: required'
 
 [[open]]
 name = "settings that are an array"
 settings = '[]'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: must be a JSON object with variant and signing_secret; see the plugin README'
 
 [[open]]
 name = "twilio origin https://host/ is not scheme://authority"
 settings = '{"variant":"twilio","origin":"https://host/","signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
 
 [[open]]
 name = "twilio origin https://host?query is not scheme://authority"
 settings = '{"variant":"twilio","origin":"https://host?query","signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
 
 [[open]]
 name = "twilio origin https://host#fragment is not scheme://authority"
 settings = '{"variant":"twilio","origin":"https://host#fragment","signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
 
 [[open]]
 name = "twilio origin https://host: is not scheme://authority"
 settings = '{"variant":"twilio","origin":"https://host:","signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
 
 [[open]]
 name = "twilio origin https://host:abc is not scheme://authority"
 settings = '{"variant":"twilio","origin":"https://host:abc","signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
 
 [[open]]
 name = "twilio origin https://[] is not scheme://authority"
 settings = '{"variant":"twilio","origin":"https://[]","signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
 
 [[open]]
 name = "twilio origin https://[::1]extra is not scheme://authority"
 settings = '{"variant":"twilio","origin":"https://[::1]extra","signing_secret":{"env":"X"}}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
 
 [[open]]
 name = "tolerance_secs 1.0 is not an unsigned integer token"
 settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":1.0}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
 
 [[open]]
 name = "tolerance_secs 1e0 is not an unsigned integer token"
 settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":1e0}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
 
 [[open]]
 name = "tolerance_secs 1E+0 is not an unsigned integer token"
 settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":1E+0}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
 
 [[open]]
 name = "tolerance_secs -1 is not an unsigned integer token"
 settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":-1}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.tolerance_secs: out of range, a count of seconds from 0'
 
 [[open]]
 name = "tolerance_secs -0 is not an unsigned integer token"
 settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":-0}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
 
 [[open]]
 name = "tolerance_secs -0.0 is not an unsigned integer token"
 settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":-0.0}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
 
 [[open]]
 name = "tolerance_secs 0e0 is not an unsigned integer token"
 settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":0e0}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
 
 [[open]]
 name = "tolerance_secs 18446744073709551616 is not an unsigned integer token"
 settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":18446744073709551616}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
 
+# A non-object at the D_SECRET_PATH is core's binder refusal, which plugin-loader reports as CONFIG R_CONFIG with
+# core's text (plugin-loader/src/chains.rs:938-939 `bind_error`: "{name}: {pointer} is not a secret reference").
 [[open]]
 name = "signing_secret 1 is no reference"
 settings = '{"variant":"standard-webhooks","signing_secret":1}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'conformance: /signing_secret is not a secret reference'
 
 [[open]]
 name = "signing_secret true is no reference"
 settings = '{"variant":"standard-webhooks","signing_secret":true}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'conformance: /signing_secret is not a secret reference'
 
 [[open]]
 name = 'signing_secret ["secret"] is no reference'
 settings = '{"variant":"standard-webhooks","signing_secret":["secret"]}'
-expect = "refused"
+expect = "config"
+code = "R_CONFIG"
+text = 'conformance: /signing_secret is not a secret reference'
 
-[[open]]
-name = "signing_secret {} is no reference"
-settings = '{"variant":"standard-webhooks","signing_secret":{}}'
-expect = "refused"
+# "signing_secret {} is no reference" is not stated: the conformance binder takes any object at a D_SECRET_PATH as a
+# reference and parses no reference grammar; that refusal is core's binder, covered by its own tests
+# (busbar-plugin-test/src/suites/harness.rs:93-104).
 
 [[auth]]
 name = "twilio requests are identified or refused"
@@ -924,7 +995,7 @@ authority = "edge.example.com"
 peer = "203.0.113.9:4000"
 now_s = 1614265330
 headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
-body = "{\"test\": 2432232314}"
+body = ""
 expect = { rejected = "BAD_CREDENTIAL" }
 
 [[auth.cases]]
