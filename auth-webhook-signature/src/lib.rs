@@ -59,20 +59,20 @@ mod settings_json;
 
 use std::sync::{Mutex, PoisonError};
 
-use busbar_plugin_abi::auth::{self, AuthReq};
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::{level, Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::need::{need, ChainBytes, SecretHandle};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{core_cfg, settled, tag, Full, Out, Writer};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::Auth;
+use busbar_plugin_sdk::host::{level, Digest, Hash, HostExt};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::auth::{
+    Answer, Auth, Deny, DescribeAuth, Facts, Methods, Now, Request, Verdict,
+};
+use busbar_plugin_sdk::typed::{
+    refused, CoreSection, Ctx, Describe, Endpoints, Fail, Full, Plugin, SecretHandle, Settled,
+};
 
 use signature::{hex_pair, Refused};
 
 #[cfg(test)]
-#[path = "settings_schema_tests.rs"]
-mod settings_schema_tests;
+#[path = "tests/schema_tests.rs"]
+mod schema_tests;
 
 #[cfg(test)]
 #[path = "tests/settings_tests.rs"]
@@ -96,12 +96,6 @@ const WEBHOOK_TIMESTAMP_HEADER: &str = "webhook-timestamp";
 const WEBHOOK_SIGNATURE_HEADER: &str = "webhook-signature";
 const TWILIO_VARIANT: &str = "twilio";
 const STANDARD_WEBHOOKS_VARIANT: &str = "standard-webhooks";
-/// The head of a D_CARRIER item for a request header that carries the credential itself (no proof flag).
-const HEADER_CARRIER: auth::CarrierRec = auth::CarrierRec {
-    place: auth::CF_HEADER,
-    flags: 0,
-};
-
 /// The Standard Webhooks default tolerance, either direction: five minutes.
 pub(crate) const DEFAULT_TOLERANCE_SECS: u64 = 300;
 
@@ -111,6 +105,12 @@ pub(crate) const DEFAULT_TOLERANCE_SECS: u64 = 300;
 /// one over anyway. One MiB: a webhook is an event notice, and no sender this image verifies sends
 /// one near it.
 pub(crate) const MAX_SIGNED_BODY: u64 = 1_048_576;
+
+/// Whether a body is longer than the bound this image states (`D_BODY_MAX`): never verified, whatever its
+/// signature.
+fn exceeds_stated_bound(len: usize) -> bool {
+    !u64::try_from(len).is_ok_and(|len| len <= MAX_SIGNED_BODY)
+}
 
 /// The most idle verification buffer sets a verifier keeps: past it, a set is dropped when its call ends.
 const MAX_SPARE: usize = 64;
@@ -325,7 +325,7 @@ impl ReplayKey {
         let end = self.len.checked_add(bytes.len().checked_mul(2)?)?;
         let tail = self.bytes.get_mut(self.len..end)?;
         for (pair, &byte) in tail.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
-            pair.copy_from_slice(&hex_pair(byte));
+            *pair = hex_pair(byte);
         }
         self.len = end;
         Some(())
@@ -333,6 +333,11 @@ impl ReplayKey {
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
+    }
+
+    /// The key as text: every key form is ASCII (a hex or UTF-8 id under an ASCII head).
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(self.as_bytes()).unwrap_or_default()
     }
 }
 
@@ -404,6 +409,8 @@ pub(crate) struct WebhookSignature {
     subject: String,
     /// The signing key (the trimmed token, or the decoded Standard Webhooks key), wiped on drop.
     key: SecureVec,
+    /// The custody handle of a bound signing secret, read by `opened`.
+    handle: Option<u32>,
     /// The settings `open` was given, when they held a literal secret: answered once by `settled`
     /// (which takes them, so they are wiped as soon as core has them), never read otherwise.
     older: Mutex<Option<SecureVec>>,
@@ -414,46 +421,42 @@ pub(crate) struct WebhookSignature {
 impl WebhookSignature {
     /// Judge one request: `Ok` identifies the sender, always with the replay claim of what was
     /// verified (no signature is admitted without one).
-    fn judge(&self, h: &Host, req: &AuthReq<'_>) -> Result<Replay, Refused> {
+    fn judge(&self, h: &impl HostExt, req: &Request<'_>) -> Result<Replay, Refused> {
         const BODY_OVER_BOUND: Refused = Refused::Reject("body-over-bound");
-        let headers = req.headers.get();
         // The bound this image states is the bound it holds to: a body longer than its signature is
         // said to cover is never verified, whatever its signature. Judged only for a request that
         // is this variant's (its header is present), so another instance's request stays NOT_MINE.
-        let body = req.body.get();
-        let over_bound = !u64::try_from(body.len()).is_ok_and(|len| len <= MAX_SIGNED_BODY);
+        let body = req.body;
+        let over_bound = exceeds_stated_bound(body.len());
         match self.variant {
             Variant::Twilio => {
-                let presented = headers
-                    .iter()
-                    .find(|line| {
-                        line.name
-                            .get()
-                            .eq_ignore_ascii_case(TWILIO_SIGNATURE_HEADER)
-                    })
-                    .map(|line| line.value.get())
+                let presented = req
+                    .headers()
+                    .find(|line| line.name.eq_ignore_ascii_case(TWILIO_SIGNATURE_HEADER))
+                    .map(|line| line.value)
                     .ok_or(Refused::NotMine)?;
                 if over_bound {
                     return Err(BODY_OVER_BOUND);
                 }
-                let signed = self.twilio(h, req, presented)?;
+                let mut signed = Digest::empty();
+                self.twilio(h, req, presented, &mut signed)?;
                 Ok(twilio_replay(signed.as_slice()))
             }
             Variant::StandardWebhooks => {
                 // Keep the first line of each name, regardless of header order or ASCII case.
                 let (mut id, mut timestamp, mut signatures) = (None, None, None);
-                for line in headers {
-                    let name = line.name.get();
+                for line in req.headers() {
+                    let name = line.name;
                     if id.is_none() && name.eq_ignore_ascii_case(WEBHOOK_ID_HEADER) {
-                        id = Some(line.value.get());
+                        id = Some(line.value);
                     } else if timestamp.is_none()
                         && name.eq_ignore_ascii_case(WEBHOOK_TIMESTAMP_HEADER)
                     {
-                        timestamp = Some(line.value.get());
+                        timestamp = Some(line.value);
                     } else if signatures.is_none()
                         && name.eq_ignore_ascii_case(WEBHOOK_SIGNATURE_HEADER)
                     {
-                        signatures = Some(line.value.get());
+                        signatures = Some(line.value);
                     } else {
                         continue;
                     }
@@ -489,7 +492,7 @@ impl WebhookSignature {
     /// it ends it, and no id can make two attempts one key.
     fn standard_webhooks(
         &self,
-        h: &Host,
+        h: &impl HostExt,
         message: &signature::Message<'_>,
         now: u64,
     ) -> Result<Replay, Refused> {
@@ -513,14 +516,20 @@ impl WebhookSignature {
 
     /// Twilio: a GET or HEAD signs the URL; a POST whose URL carries `bodySHA256` signs the URL and binds
     /// the body by that digest; any other POST signs the URL plus its form parameters, at most
-    /// [`signature::MAX_FORM_PAIRS`] of them. A match returns the SHA-256 of the signed message under
+    /// [`signature::MAX_FORM_PAIRS`] of them. A match writes the SHA-256 of the signed message under
     /// the configured origin ([`signature::twilio_verify`]), which the replay claim keys on.
-    fn twilio(&self, h: &Host, req: &AuthReq<'_>, presented: &[u8]) -> Result<Digest, Refused> {
-        let (method, body) = (req.method.get(), req.body.get());
-        let query = req.query.get().as_bytes();
+    fn twilio(
+        &self,
+        h: &impl HostExt,
+        req: &Request<'_>,
+        presented: &[u8],
+        out: &mut Digest,
+    ) -> Result<(), Refused> {
+        let (method, body) = (req.method, req.body);
+        let query = req.query.as_bytes();
         let url = signature::Url {
             origin: self.origin.as_bytes(),
-            path: req.path.get().as_bytes(),
+            path: req.path.as_bytes(),
             query: (!query.is_empty()).then_some(query),
         };
         let form = if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
@@ -548,9 +557,9 @@ impl WebhookSignature {
             &self.key,
             &url,
             alt_origin,
-            form,
-            presented,
+            &signature::Sent { form, presented },
             &mut scratch,
+            out,
         );
         if scratch.keepable() {
             let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
@@ -564,7 +573,7 @@ impl WebhookSignature {
     /// Refusal context uses only the public configured identity, escaped as text, and the static
     /// variant. Neither the presented signature nor the signing key is logged. Nothing is formatted
     /// when the host does not log at info.
-    fn log_reject(&self, h: &Host, reason: &str) {
+    fn log_reject(&self, h: &impl HostExt, reason: &str) {
         if h.log_enabled(level::INFO) {
             h.log(
                 level::INFO,
@@ -578,25 +587,24 @@ impl WebhookSignature {
     }
 }
 
-impl Open for WebhookSignature {
-    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let (settings, older) = config.with(|bag| {
-            Settings::parse(bag)
-                .map_err(config_refusal)
-                .map(|settings| {
-                    let older = matches!(settings.signing_secret, Secret::Literal(_))
-                        .then(|| SecureVec::from(bag));
-                    (settings, older)
-                })
-        })?;
+impl Plugin for WebhookSignature {
+    const SCHEMA: &'static str = SETTINGS_SCHEMA;
+
+    /// The settings, read; a literal secret makes the key here, a bound one is read by `opened` (host I/O).
+    fn open(cx: Ctx<'static>, bag: &[u8]) -> Result<Self, Fail> {
+        let settings = Settings::parse(bag).map_err(config_refusal)?;
+        let older =
+            matches!(settings.signing_secret, Secret::Literal(_)).then(|| SecureVec::from(bag));
+        // Settings::parse admitted only a handle in 1..=65535.
+        let handle = match &settings.signing_secret {
+            Secret::Bound(handle) => Some(*handle as u32),
+            Secret::Literal(_) => None,
+        };
         let key = match settings.signing_secret {
             Secret::Literal(key) => key,
-            Secret::Bound(handle) => {
-                // Settings::parse admitted only a handle in 1..=65535.
-                let secret = need::secret(SecretHandle(handle as u32)).await?;
-                signing_key(settings.variant, &secret[..]).map_err(config_refusal)?
-            }
+            Secret::Bound(_) => SecureVec::new(),
         };
+        let h = cx.services();
         let origin = settings.origin.unwrap_or_default();
         let requested_tolerance = settings.tolerance_secs.unwrap_or(DEFAULT_TOLERANCE_SECS);
         let tolerance_secs = requested_tolerance.min(MAX_TOLERANCE_SECS);
@@ -617,15 +625,25 @@ impl Open for WebhookSignature {
                 .subject
                 .unwrap_or_else(|| settings.variant.default_subject()),
             key,
+            handle,
             older: Mutex::new(older),
             spare: Mutex::new(Vec::new()),
         })
     }
 
+    /// The bound signing secret, asked of custody: the key an instance judges with.
+    async fn opened(mut self, cx: Ctx<'static>) -> Result<Self, Fail> {
+        if let Some(handle) = self.handle {
+            let secret = cx.need(SecretHandle(handle)).await?;
+            self.key = signing_key(self.variant, &secret[..]).map_err(config_refusal)?;
+        }
+        Ok(self)
+    }
+
     /// Older settings (a literal secret) are answered as they were given, with `CORE_CFG(LIFT)` at the
     /// secret's position: core writes the literal to a secret file and the reference in its place.
     /// Current settings write nothing.
-    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+    fn settled(&self, out: &mut Settled<'_, '_>) -> Result<(), Full> {
         let older = self
             .older
             .lock()
@@ -633,8 +651,8 @@ impl Open for WebhookSignature {
             .take();
         match older {
             Some(bag) => {
-                settled::config(w, &bag[..])?;
-                settled::core_cfg(w, core_cfg::LIFT, "", LIFT_POINTER)
+                out.config(&bag[..])?;
+                out.core(CoreSection::Lift, "", LIFT_POINTER)
             }
             None => Ok(()),
         }
@@ -642,63 +660,60 @@ impl Open for WebhookSignature {
 
     /// DRY_RUN: the settings shapes `open` takes. A reference is resolved only by `open`. No
     /// endpoint is opened or fetched.
-    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+    fn check(_cx: Ctx<'static>, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         Settings::parse(config).map(drop).map_err(config_refusal)
     }
 
     fn describe(d: &mut Describe<'_>) {
-        d.methods(auth::M_VERIFY)
-            .facts(auth::FB_NEEDS_BODY)
-            .schema(SETTINGS_SCHEMA)
-            .secret_path(SECRET_PATH)
-            // D_CARRIER: each signature header carries the credential itself, raw (no scheme word, no
-            // proof flag).
-            .item_pod_nested(auth::tag::D_CARRIER, &HEADER_CARRIER, |carrier| {
-                carrier.put_text(auth::tag::DC_FIELD, TWILIO_SIGNATURE_HEADER)
-            })
-            .item_pod_nested(auth::tag::D_CARRIER, &HEADER_CARRIER, |carrier| {
-                carrier.put_text(auth::tag::DC_FIELD, WEBHOOK_SIGNATURE_HEADER)
-            })
-            // The body-coverage statement (a Pod `U64Rec`: one u64): the most body bytes a
-            // signature covers.
-            .item(auth::tag::D_BODY_MAX, &MAX_SIGNED_BODY.to_ne_bytes());
+        // Each signature header carries the credential itself, raw (no scheme word, no proof flag); the
+        // body-coverage statement is the most body bytes a signature covers.
+        d.secret_path(SECRET_PATH)
+            .carrier(TWILIO_SIGNATURE_HEADER, None, false)
+            .carrier(WEBHOOK_SIGNATURE_HEADER, None, false)
+            .body_max(MAX_SIGNED_BODY);
     }
 }
 
 impl From<Refused> for Fail {
     fn from(refusal: Refused) -> Self {
         match refusal {
-            Refused::NotMine => Fail::refused(auth::NOT_MINE),
-            Refused::Reject(reason) => Fail::refused_because(auth::BAD_CREDENTIAL, reason),
+            Refused::NotMine => Deny::NotMine.into(),
+            Refused::Reject(reason) => Deny::BadCredential.because(reason),
             Refused::Crypto(error) => error.into(),
         }
     }
 }
 
 impl Auth for WebhookSignature {
+    const METHODS: Methods = Methods::VERIFY;
+    const FACTS: Facts = Facts::NEEDS_BODY;
+
     /// Pure compute over the request: the signature of this instance's variant, or `NOT_MINE` when its
     /// header is absent. Every identity carries its replay claim; a Standard Webhooks identity also
     /// strips its own two other lines. Core never verdict-caches an `FB_NEEDS_BODY` instance, and the
     /// answer says so.
-    fn verify(&self, h: &Host, req: &AuthReq<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn verify<'w>(
+        &self,
+        cx: Ctx<'_>,
+        req: &Request<'_>,
+        v: Verdict<'w, Now<'_>>,
+    ) -> Result<Answer<'w>, Fail> {
+        let h = cx.services();
         let replay = self.judge(h, req).map_err(|refusal| {
             if let Refused::Reject(reason) = refusal {
                 self.log_reject(h, reason);
             }
             Fail::from(refusal)
         })?;
-        out.put_text(tag::ID_SUBJECT, &self.subject)?;
+        let mut id = v.allow(&self.subject)?;
         if self.variant == Variant::StandardWebhooks {
-            out.put_text(auth::tag::STRIP, WEBHOOK_ID_HEADER)?;
-            out.put_text(auth::tag::STRIP, WEBHOOK_TIMESTAMP_HEADER)?;
+            id.strip(WEBHOOK_ID_HEADER)?;
+            id.strip(WEBHOOK_TIMESTAMP_HEADER)?;
         }
-        out.put_fact(auth::F_CACHE_S, 0)?;
-        let claim = auth::ReplayRec {
-            ttl_s: replay.ttl_s,
-        };
-        out.put_pod_tail(auth::tag::REPLAY, &claim, replay.key.as_bytes())?;
-        Ok(())
+        id.cache_s(0)?;
+        id.replay(replay.key.as_str(), replay.ttl_s)?;
+        Ok(id.done())
     }
 }
 
-busbar_plugin_abi::plugin!(Auth, WebhookSignature, former_names: "webhook-signature");
+busbar_plugin_sdk::typed_plugin!(Auth, WebhookSignature, former_names: "webhook-signature");

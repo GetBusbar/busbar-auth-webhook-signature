@@ -12,8 +12,8 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt};
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// Lower-case hex digits.
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -257,27 +257,38 @@ fn under<'m>(message: &'m mut [u8], room: usize, origin: &[u8]) -> &'m [u8] {
     &message[at..]
 }
 
+/// What a twilio request carries besides its URL: the raw form body of a form POST, and the presented
+/// signature.
+#[derive(Clone, Copy)]
+pub(crate) struct Sent<'a> {
+    /// The form body; `None` = the request is not a form POST.
+    pub form: Option<&'a [u8]>,
+    /// The signature as presented.
+    pub presented: &'a [u8],
+}
+
 /// Whether `presented` is the HMAC-SHA1 (base64, as Twilio presents it) of `url` and, for a form POST,
 /// of the sorted form `body`, under `key`; or of the same message with the origin replaced by
 /// `alternate_origin` (the other spelling Twilio's reference validators accept). Both MACs are
 /// computed over the one message buffer and both are compared when an alternate exists, whichever
 /// matches.
 ///
-/// A match returns the SHA-256 of the signed message under the configured origin: the one name
+/// A match writes the SHA-256 of the signed message under the configured origin into `out`: the one name
 /// of this signed request whichever origin spelling it was signed with, which its replay claim keys on.
 ///
 /// # Errors
 /// The reason word of a form body or signature that is refused, or the host's crypto failing.
 pub(crate) fn twilio_verify(
-    h: &Host,
+    h: &impl HostExt,
     key: &[u8],
     url: &Url<'_>,
     alternate_origin: Option<&[u8]>,
-    form: Option<&[u8]>,
-    presented: &[u8],
+    sent: &Sent<'_>,
     scratch: &mut Scratch,
-) -> Result<Digest, Refused> {
+    out: &mut Digest,
+) -> Result<(), Refused> {
     const MISMATCH: Refused = Refused::Reject("twilio-mismatch");
+    let Sent { form, presented } = *sent;
     decode_form(form.unwrap_or_default(), scratch).map_err(Refused::Reject)?;
     let Some(tag) = Tag::decode(presented.trim_ascii()) else {
         return Err(MISMATCH);
@@ -298,9 +309,8 @@ pub(crate) fn twilio_verify(
         return Err(MISMATCH);
     }
     let signed = under(message, room, url.origin);
-    let mut digest = Digest::empty();
-    h.digest_into(Hash::Sha256, signed, &mut digest)?;
-    Ok(digest)
+    h.digest_into(Hash::Sha256, signed, out)?;
+    Ok(())
 }
 
 /// The value of query parameter `name` in `query` (raw, not decoded); `None` = absent.
@@ -318,7 +328,7 @@ pub(crate) fn query_param<'q>(query: &'q [u8], name: &[u8]) -> Option<&'q [u8]> 
 /// # Errors
 /// The host's crypto failed.
 pub(crate) fn body_sha256_matches(
-    h: &Host,
+    h: &impl HostExt,
     body: &[u8],
     expected_hex: &[u8],
 ) -> Result<bool, CryptoErr> {
@@ -401,7 +411,7 @@ impl Message<'_> {
 /// The reason word (invalid identifier, malformed timestamp, timestamp outside the tolerance, or no
 /// matching `v1` entry), or the host's crypto failing.
 pub(crate) fn standard_webhooks_verify(
-    h: &Host,
+    h: &impl HostExt,
     key: &[u8],
     message: &Message<'_>,
     now: u64,

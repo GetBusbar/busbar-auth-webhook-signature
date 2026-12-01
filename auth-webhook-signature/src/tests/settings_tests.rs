@@ -1,6 +1,6 @@
 //! The settings document, the signing-secret shapes and the origin's default-port toggle: the parts of
 //! the plugin that need no host. What the signatures do over a request is the SDK auth suite's
-//! (`auth-webhook-signature-plugin/tests/suite.rs`).
+//! (`testing/conformance/cases.toml`).
 
 use super::*;
 
@@ -18,7 +18,7 @@ const NOT_SET: &str = "settings.signing_secret: the secret is not set";
 #[test]
 fn signing_keys_use_shared_byte_custody_without_a_length_cap() {
     let token = "t".repeat(17 * 1024);
-    let key: busbar_plugin_abi::secure::SecureVec =
+    let key: busbar_plugin_sdk::secure::SecureVec =
         signing_key(Variant::Twilio, token.as_bytes()).expect("a long token");
     assert_eq!(key.as_slice(), token.as_bytes());
     for (encoded, decoded) in [
@@ -26,7 +26,7 @@ fn signing_keys_use_shared_byte_custody_without_a_length_cap() {
         (b"Zm8=", b"fo"),
         (b" Zm9v\n", b"foo"),
     ] {
-        let key: busbar_plugin_abi::secure::SecureVec =
+        let key: busbar_plugin_sdk::secure::SecureVec =
             signing_key(Variant::StandardWebhooks, encoded).expect("a base64 key");
         assert_eq!(key.as_slice(), decoded);
     }

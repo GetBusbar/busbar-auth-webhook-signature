@@ -1,0 +1,1333 @@
+# Conformance cases for busbar-auth-webhook-signature (format busbar.conformance.cases/1), run in CI by
+# busbar-plugin-conformance against the built image. Signatures are computed independently of the code under test
+# (openssl HMAC-SHA1 for Twilio, HMAC-SHA256 for Standard Webhooks) except the two published vectors, which are the
+# vendors' own constants. Converted from the former busbar-plugin-test suite (auth-webhook-signature-plugin/tests/suite.rs).
+format = "busbar.conformance.cases/1"
+kind = "auth"
+
+[image]
+former_names = ["webhook-signature"]
+
+# R131: no `unsafe` and no raw back door in test-reachable code (was tests/abi_scan.rs).
+[source]
+dir = "../.."
+
+[describe]
+name = "busbar-auth-webhook-signature"
+absent_items = [0x0180]
+
+# D_BODY_MAX: the most body bytes a signature covers (1 MiB, native-endian u64); D_CARRIER: the credential headers.
+[[describe.items]]
+tag = 389
+body = { hex = "00 00 10 00 00 00 00 00" }
+
+[[describe.items]]
+tag = 391
+
+# the describe states no retired D_CRED_HEADER item
+
+[[open]]
+name = "the image states its credential headers as D_CARRIER only"
+settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+call = "open"
+expect = "ok"
+port = { cred_headers = ["x-twilio-signature", "webhook-signature"] }
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+[[open]]
+name = "a twilio settings bag opens"
+settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+expect = "ok"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+[[open]]
+name = "a standard-webhooks settings bag opens"
+settings = { variant = "standard-webhooks", subject = "conformance-sender", signing_secret = { env = "WEBHOOK_SECRET" } }
+expect = "ok"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[open]]
+name = "a standard-webhooks secret that is not base64 refuses the open"
+settings = { variant = "standard-webhooks", subject = "conformance-sender", signing_secret = { env = "WEBHOOK_SECRET" } }
+# call = "open": the check (DRY_RUN) resolves no secret; core binds the D_SECRET_PATH as a handle with DeniedNeeds
+# (plugin-loader/src/chains.rs:54, :1795-1815), so only the open judges the resolved value.
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_%%%" }]
+
+[[open]]
+name = "a blank standard-webhooks secret refuses the open"
+settings = { variant = "standard-webhooks", subject = "conformance-sender", signing_secret = { env = "WEBHOOK_SECRET" } }
+# call = "open": the check (DRY_RUN) resolves no secret; core binds the D_SECRET_PATH as a handle with DeniedNeeds
+# (plugin-loader/src/chains.rs:54, :1795-1815), so only the open judges the resolved value.
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "   " }]
+
+[[open]]
+name = "an empty twilio secret refuses the open"
+settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+# call = "open": the check (DRY_RUN) resolves no secret; core binds the D_SECRET_PATH as a handle with DeniedNeeds
+# (plugin-loader/src/chains.rs:54, :1795-1815), so only the open judges the resolved value.
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "" }]
+
+[[open]]
+name = "a twilio secret that is not UTF-8 refuses the open"
+settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+# call = "open": the check (DRY_RUN) resolves no secret; core binds the D_SECRET_PATH as a handle with DeniedNeeds
+# (plugin-loader/src/chains.rs:54, :1795-1815), so only the open judges the resolved value.
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = { hex = "ff fe" } }]
+
+# The settings the schema and the parser take or refuse (core judges them: the former schema-vs-parser unit matrix).
+
+[[open]]
+name = "standard-webhooks null members are absent"
+settings = '{"variant":"standard-webhooks","origin":null,"tolerance_secs":null,"subject":null,"signing_secret":{"env":"X"}}'
+expect = "ok"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[open]]
+name = "zero tolerance, blank subject"
+settings = '{"variant":"standard-webhooks","tolerance_secs":0,"subject":" ","signing_secret":{"env":"X"}}'
+expect = "ok"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[open]]
+name = "twilio origin with an IPv6 host and its default port"
+settings = '{"variant":"twilio","origin":"https://[::1]:443","signing_secret":{"env":"X"}}'
+expect = "ok"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+[[open]]
+name = "twilio origin with userinfo"
+settings = '{"variant":"twilio","origin":"https://userinfo@host","signing_secret":{"env":"X"}}'
+expect = "ok"
+[open.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+# Settings refusals are the plugin's own (R_CONFIG with its text): at this engine core runs no JSON Schema validator
+# over the bag (plugin-loader/src/chains.rs:1229-1231 `prepare_with_id`: "The D_SCHEMA check is the plugin's own
+# `open`/`check` (the engine graph carries no JSON Schema validator)"). The plugin's check and open both run
+# Settings::parse first (auth-webhook-signature/src/lib.rs `open`, `check`), so the default call = "both" holds.
+[[open]]
+name = "standard-webhooks takes no origin"
+settings = '{"variant":"standard-webhooks","origin":"https://edge.example","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: a `twilio` setting'
+
+[[open]]
+name = "twilio requires an origin"
+settings = '{"variant":"twilio","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: required for `twilio`'
+
+[[open]]
+name = "twilio origin null is no origin"
+settings = '{"variant":"twilio","origin":null,"signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: required for `twilio`'
+
+[[open]]
+name = "twilio takes no tolerance"
+settings = '{"variant":"twilio","origin":"https://host","tolerance_secs":0,"signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.tolerance_secs: a `standard-webhooks` setting'
+
+[[open]]
+name = "an empty subject"
+settings = '{"variant":"standard-webhooks","subject":"","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.subject: must not be empty'
+
+[[open]]
+name = "an unknown variant"
+settings = '{"variant":"unknown","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.variant: must be `twilio` or `standard-webhooks`'
+
+[[open]]
+name = "no variant"
+settings = '{"signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.variant: required, `twilio` or `standard-webhooks`'
+
+[[open]]
+name = "no signing secret"
+settings = '{"variant":"standard-webhooks"}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.signing_secret: required'
+
+[[open]]
+name = "settings that are an array"
+settings = '[]'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: must be a JSON object with variant and signing_secret; see the plugin README'
+
+[[open]]
+name = "twilio origin https://host/ is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://host/","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
+
+[[open]]
+name = "twilio origin https://host?query is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://host?query","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
+
+[[open]]
+name = "twilio origin https://host#fragment is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://host#fragment","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
+
+[[open]]
+name = "twilio origin https://host: is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://host:","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
+
+[[open]]
+name = "twilio origin https://host:abc is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://host:abc","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
+
+[[open]]
+name = "twilio origin https://[] is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://[]","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
+
+[[open]]
+name = "twilio origin https://[::1]extra is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://[::1]extra","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
+
+[[open]]
+name = "tolerance_secs 1.0 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":1.0}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
+
+[[open]]
+name = "tolerance_secs 1e0 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":1e0}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
+
+[[open]]
+name = "tolerance_secs 1E+0 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":1E+0}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
+
+[[open]]
+name = "tolerance_secs -1 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":-1}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.tolerance_secs: out of range, a count of seconds from 0'
+
+[[open]]
+name = "tolerance_secs -0 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":-0}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
+
+[[open]]
+name = "tolerance_secs -0.0 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":-0.0}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
+
+[[open]]
+name = "tolerance_secs 0e0 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":0e0}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
+
+[[open]]
+name = "tolerance_secs 18446744073709551616 is not an unsigned integer token"
+settings = '{"variant":"standard-webhooks","signing_secret":{"env":"X"},"tolerance_secs":18446744073709551616}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings: a value has the wrong type'
+
+# A non-object at the D_SECRET_PATH is core's binder refusal, which plugin-loader reports as CONFIG R_CONFIG with
+# core's text (plugin-loader/src/chains.rs:938-939 `bind_error`: "{name}: {pointer} is not a secret reference").
+[[open]]
+name = "signing_secret 1 is no reference"
+settings = '{"variant":"standard-webhooks","signing_secret":1}'
+expect = "config"
+code = "R_CONFIG"
+text = 'conformance: /signing_secret is not a secret reference'
+
+[[open]]
+name = "signing_secret true is no reference"
+settings = '{"variant":"standard-webhooks","signing_secret":true}'
+expect = "config"
+code = "R_CONFIG"
+text = 'conformance: /signing_secret is not a secret reference'
+
+[[open]]
+name = 'signing_secret ["secret"] is no reference'
+settings = '{"variant":"standard-webhooks","signing_secret":["secret"]}'
+expect = "config"
+code = "R_CONFIG"
+text = 'conformance: /signing_secret is not a secret reference'
+
+# "signing_secret {} is no reference" is not stated: the conformance binder takes any object at a D_SECRET_PATH as a
+# reference and parses no reference grammar; that refusal is core's binder, covered by its own tests
+# (busbar-plugin-test/src/suites/harness.rs:93-104).
+
+[[auth]]
+name = "twilio requests are identified or refused"
+settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+[auth.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+[[auth.cases]]
+# a GET signs the URL alone
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "rhDrLFwP8dmXz4uJdHWR870WHxY="]]
+body = ""
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# a HEAD signs the URL alone
+method = "HEAD"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "rhDrLFwP8dmXz4uJdHWR870WHxY="]]
+body = ""
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# a padded signature is trimmed
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", " 	rhDrLFwP8dmXz4uJdHWR870WHxY=	 "]]
+body = ""
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# the default port added is accepted
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "d+VsaPYEEUTjqckTixglgBHGJvo="]]
+body = ""
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# another port is refused
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "/tyCGFKKLMNPQZl2iIUtSFmC0LM="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a signature replayed on another URL is refused
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "7ilLUT3bGPen2FUqL+ptTx/ZnQs="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a signature made with another token is refused
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "8YUaKrAjfKSskhQX9s3QqaTR8ZE="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a signature on another path is refused
+method = "GET"
+path = "/twilio/other"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "rhDrLFwP8dmXz4uJdHWR870WHxY="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a signature that is not base64 is refused
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "not base64!"]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# an empty signature is refused
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", ""]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a GET carrying a body is refused
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "rhDrLFwP8dmXz4uJdHWR870WHxY="]]
+body = "x=1"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a form POST signs the URL and its sorted distinct parameters
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "SRflhf62MmgHhd0zMGEOASbkYKE="]]
+body = "To=%2B18005551212&From=%2B1+234&CallSid=CA1&CallSid=CA1"
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# a tampered form is refused
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "SRflhf62MmgHhd0zMGEOASbkYKE="]]
+body = "To=%2B18005551212&From=%2B1+235&CallSid=CA1"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a form that does not decode is refused
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "SRflhf62MmgHhd0zMGEOASbkYKE="]]
+body = "a=%zz"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a JSON POST is bound by its bodySHA256
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme&bodySHA256=0a1ff7634d9ab3b95db5c9a2dfe9416e41502b283a80c7cf19632632f96e6620"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "muWFsYQhNMnNYBcsFWzQdd6eO3g="]]
+body = "{\"property\": \"value\", \"boolean\": true}"
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# a JSON POST with another body is refused
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme&bodySHA256=0a1ff7634d9ab3b95db5c9a2dfe9416e41502b283a80c7cf19632632f96e6620"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "muWFsYQhNMnNYBcsFWzQdd6eO3g="]]
+body = "{\"property\": \"other\"}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# no signature of this variant is not-mine
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = []
+body = ""
+expect = "not-mine"
+
+[[auth.cases]]
+# another variant's headers are not-mine
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["webhook-id", "msg_1"]]
+body = "To=%2B18005551212&From=%2B1+234&CallSid=CA1&CallSid=CA1"
+expect = "not-mine"
+
+[[auth.cases]]
+# an unrelated header is not-mine
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["authorization", "Bearer something"]]
+body = "To=%2B18005551212&From=%2B1+234&CallSid=CA1&CallSid=CA1"
+expect = "not-mine"
+
+[[auth]]
+name = "twilio published request-validation vector"
+settings = { variant = "twilio", origin = "https://mycompany.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+[auth.needs]
+secrets = [{ pointer = "/signing_secret", value = "12345" }]
+
+[[auth.cases]]
+# the published signature verifies
+method = "POST"
+path = "/myapp.php"
+query = "foo=1&bar=2"
+authority = "edge.example.com"
+now_s = 0
+headers = [["x-twilio-signature", "0/KCTR6DLpKmkAf8muzZqo1nDgQ="]]
+body = "To=%2B18005551212&From=%2B12349013030&Digits=1234&Caller=%2B12349013030&CallSid=CA1234567890ABCDE"
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# a tampered published signature is refused
+method = "POST"
+path = "/myapp.php"
+query = "foo=1&bar=2"
+authority = "edge.example.com"
+now_s = 0
+headers = [["x-twilio-signature", "AAAAAAAAAAAAAAAAAAAAAAAAAAA="]]
+body = "To=%2B18005551212&From=%2B12349013030&Digits=1234&Caller=%2B12349013030&CallSid=CA1234567890ABCDE"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth]]
+name = "a configured default port may be left out of the signed url"
+settings = { variant = "twilio", origin = "wss://edge.example.com:443", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+[auth.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+[[auth.cases]]
+# a GET signed without the port verifies
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "rhDrLFwP8dmXz4uJdHWR870WHxY="]]
+body = ""
+expect = { subject = "webhook-signature:twilio", replay = { key = "twilio-sha256/4c01631a48d9cdc99b6eb8cad8a683e7d1fa5e34da7594fcbe8a3a42a5a70a85", ttl_s = 86400 } }
+
+[[auth.cases]]
+# a GET signed with the port verifies
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "d+VsaPYEEUTjqckTixglgBHGJvo="]]
+body = ""
+expect = { subject = "webhook-signature:twilio", replay = { key = "twilio-sha256/4c01631a48d9cdc99b6eb8cad8a683e7d1fa5e34da7594fcbe8a3a42a5a70a85", ttl_s = 86400 } }
+
+[[auth.cases]]
+# a form POST signed without the port verifies
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "7D19sw4cwaZusl3AzmCB2DTmfmI="]]
+body = "To=%2B18005551212&CallSid=CA123"
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# another port is refused
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "/tyCGFKKLMNPQZl2iIUtSFmC0LM="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth]]
+name = "a trailing slash is signed as received and never toggled"
+settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+[auth.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+[[auth.cases]]
+# the path verifies its own signature
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "rhDrLFwP8dmXz4uJdHWR870WHxY="]]
+body = ""
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# the slashed path verifies its own signature
+method = "GET"
+path = "/twilio/inbound/"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "9pvQXPlF2/RvtsWwzVB9hHANW54="]]
+body = ""
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# the root verifies its own signature
+method = "GET"
+path = "/"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "yaWn2y66YVFU+hxgSCDpc+Rf9JA="]]
+body = ""
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# a slash added is refused
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "9pvQXPlF2/RvtsWwzVB9hHANW54="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a slash added under the default port is refused
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "b4KPRGH/E6ehfj09hsdsln12CFY="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a slash removed is refused
+method = "GET"
+path = "/twilio/inbound/"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "rhDrLFwP8dmXz4uJdHWR870WHxY="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a slash removed under the default port is refused
+method = "GET"
+path = "/twilio/inbound/"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "d+VsaPYEEUTjqckTixglgBHGJvo="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a root request does not verify the bare origin
+method = "GET"
+path = "/"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "zjEV0TRm6I/4b5vfAaypcN37guU="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a root request does not verify the bare origin with the port
+method = "GET"
+path = "/"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "430NC0KQzpMv8aFlmdfCIf/GprM="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth]]
+name = "a rotated secret accepts its own signatures"
+settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+[auth.needs]
+secrets = [{ pointer = "/signing_secret", value = "the-rotated-token" }]
+
+[[auth.cases]]
+# the new token's signature is accepted
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "wOodScu3PZ304sRDNDq6TE2qcNI="]]
+body = ""
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# the old token's signature is refused
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "rhDrLFwP8dmXz4uJdHWR870WHxY="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth]]
+name = "the body sha256 binding takes either case and exactly 64 hex chars"
+settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+[auth.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+[[auth.cases]]
+# a bodySHA256 of the upper form
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme&bodySHA256=0A1FF7634D9AB3B95DB5C9A2DFE9416E41502B283A80C7CF19632632F96E6620"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "Dki5JMJaEkDfz8pV7lDbKmISo7k="]]
+body = "{\"property\": \"value\", \"boolean\": true}"
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth.cases]]
+# a bodySHA256 of the short form
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme&bodySHA256=0a1ff7634d9ab3b95db5c9a2dfe9416e41502b283a80c7cf19632632f96e662"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "YEQB98ULXr0HRGDzHZjBbETpgHA="]]
+body = "{\"property\": \"value\", \"boolean\": true}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a bodySHA256 of the long form
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme&bodySHA256=0a1ff7634d9ab3b95db5c9a2dfe9416e41502b283a80c7cf19632632f96e66200"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "SQ6TLd+wD8s605HpBC62lEpxCXQ="]]
+body = "{\"property\": \"value\", \"boolean\": true}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth]]
+name = "a verified twilio post claims the digest of its signed message"
+settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+[auth.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+[[auth.cases]]
+# a form post claims the digest of its signed message
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "SRflhf62MmgHhd0zMGEOASbkYKE="]]
+body = "To=%2B18005551212&From=%2B1+234&CallSid=CA1&CallSid=CA1"
+expect = { subject = "webhook-signature:twilio", replay = { key = "twilio-sha256/ba5c99d3864c84621c6a0e69a8cf2d7ce622b170dc4d1b728fa617673dbf5b0f", ttl_s = 86400 } }
+
+[[auth.cases]]
+# a json post claims the digest of its signed url
+method = "POST"
+path = "/twilio/inbound"
+query = "tenant=acme&bodySHA256=0a1ff7634d9ab3b95db5c9a2dfe9416e41502b283a80c7cf19632632f96e6620"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["x-twilio-signature", "muWFsYQhNMnNYBcsFWzQdd6eO3g="]]
+body = "{\"property\": \"value\", \"boolean\": true}"
+expect = { subject = "webhook-signature:twilio", replay = { key = "twilio-sha256/33a4aef0ccaba9b9445fd172f1c12995d73e47bf0edf2a921c8653cc37eb0953", ttl_s = 86400 } }
+
+[[auth]]
+name = "header names match in any ascii case (twilio)"
+settings = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+[auth.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+[[auth.cases]]
+# an upper-cased header name matches
+method = "GET"
+path = "/twilio/inbound"
+query = "tenant=acme"
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 0
+headers = [["X-Twilio-Signature", "rhDrLFwP8dmXz4uJdHWR870WHxY="]]
+body = ""
+expect = { subject = "webhook-signature:twilio" }
+
+[[auth]]
+name = "standard-webhooks deliveries are identified or refused"
+settings = { variant = "standard-webhooks", subject = "conformance-sender", signing_secret = { env = "WEBHOOK_SECRET" } }
+[auth.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[auth.cases]]
+# the published delivery is identified
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { subject = "conformance-sender" }
+
+[[auth.cases]]
+# a delivery 300 s in the future is accepted for 1 s
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265630
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { subject = "conformance-sender", replay = { key = "standard-webhooks/1614265330/msg_p5jXN8AQM9LWM0D4loKWxJek", ttl_s = 1 } }
+
+[[auth.cases]]
+# a delivery 300 s old is accepted for 601 s
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265030
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { subject = "conformance-sender", replay = { key = "standard-webhooks/1614265330/msg_p5jXN8AQM9LWM0D4loKWxJek", ttl_s = 601 } }
+
+[[auth.cases]]
+# a space-separated signature list is searched
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "  v1,AAAA v2,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE= v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE= v1,not-base64!	 "]]
+body = "{\"test\": 2432232314}"
+expect = { subject = "conformance-sender" }
+
+[[auth.cases]]
+# a padded timestamp is trimmed
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", " 	1614265330	 "], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { subject = "conformance-sender" }
+
+[[auth.cases]]
+# another signature is refused
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,Ceo5qEr07ixe2NLpvHk3FH9bwy/WavXrAFQ/9tdO6mc="]]
+body = "{\"test\": 2432232314}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# only a v2 signature is refused
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v2,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# another id is refused
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_other"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# another body is refused
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 1}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# an empty body is refused
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = ""
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# 301 s in the future is refused
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265631
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# 301 s old is refused
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265029
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a timestamp that is not a number is refused
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "soon"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a missing signature is refused
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"]]
+body = "{\"test\": 2432232314}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a signature alone is refused
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# no headers is not-mine
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = []
+body = "{\"test\": 2432232314}"
+expect = "not-mine"
+
+[[auth.cases]]
+# a twilio header alone is not-mine
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["x-twilio-signature", "AAAAAAAAAAAAAAAAAAAAAAAAAAA="]]
+body = "{\"test\": 2432232314}"
+expect = "not-mine"
+
+[[auth.cases]]
+# mixed-case header names match
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["Webhook-Id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["WEBHOOK-TIMESTAMP", "1614265330"], ["Webhook-Signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { subject = "conformance-sender" }
+
+[[auth.cases]]
+# the first line of a name wins
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-id", "msg_other"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { subject = "conformance-sender" }
+
+[[auth.cases]]
+# a later line of a name is ignored
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_other"], ["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+# a webhook id too long for the text key is claimed by its digest
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,qB6E9O8nTZYIRTCDDsLk7+YWgUnxqlTllAcYmnnmfb4="]]
+body = "{\"test\": 2432232314}"
+expect = { subject = "conformance-sender", replay = { key = "standard-webhooks-sha256/1614265330/1ec468c5c013225655edd454390971e6809608cdd29d064f08460577556ef538", ttl_s = 301 } }
+
+[[auth]]
+name = "a secret without the whsec_ prefix, with surrounding whitespace"
+settings = { variant = "standard-webhooks", subject = "conformance-sender", signing_secret = { env = "WEBHOOK_SECRET" } }
+[auth.needs]
+secrets = [{ pointer = "/signing_secret", value = " MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw\n" }]
+
+[[auth.cases]]
+# the published delivery is identified
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { subject = "conformance-sender" }
+
+[[auth]]
+name = "a configured tolerance of zero"
+settings = { variant = "standard-webhooks", tolerance_secs = 0, signing_secret = { env = "WEBHOOK_SECRET" } }
+[auth.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[auth.cases]]
+# the exact second is accepted
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { subject = "webhook-signature:standard-webhooks" }
+
+[[auth.cases]]
+# one second later is refused
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265331
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth]]
+name = "the configured tolerance is capped"
+settings = { variant = "standard-webhooks", tolerance_secs = 43200, signing_secret = { env = "WEBHOOK_SECRET" } }
+[auth.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[auth.cases]]
+# the replay claim lives for the capped tolerance
+method = "POST"
+path = "/v1/webhooks/inbound"
+query = ""
+authority = "edge.example.com"
+peer = "203.0.113.9:4000"
+now_s = 1614265330
+headers = [["webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"], ["webhook-timestamp", "1614265330"], ["webhook-signature", "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="]]
+body = "{\"test\": 2432232314}"
+expect = { subject = "webhook-signature:standard-webhooks", replay = { key = "standard-webhooks/1614265330/msg_p5jXN8AQM9LWM0D4loKWxJek", ttl_s = 43200 } }
+
+[[migrate]]
+name = "a literal twilio secret is lifted, not refused"
+bag = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = "twilio-auth-token" }
+expect = { settled = { core_cfg = [{ section = 7, name = "", value = "\"/signing_secret\"" }] } }
+
+[[migrate]]
+name = "a literal standard-webhooks secret is lifted, not refused"
+bag = { variant = "standard-webhooks", subject = "conformance-sender", signing_secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }
+expect = { settled = { core_cfg = [{ section = 7, name = "", value = "\"/signing_secret\"" }] } }
+
+[[migrate]]
+name = "a twilio secret reference is current"
+bag = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+expect = { settled = {} }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "twilio-auth-token" }]
+
+[[migrate]]
+name = "a standard-webhooks secret reference is current"
+bag = { variant = "standard-webhooks", subject = "conformance-sender", signing_secret = { env = "WEBHOOK_SECRET" } }
+expect = { settled = {} }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "malformed json is refused"
+bag = "{ not json"
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "an array is refused"
+bag = "[]"
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "null is refused"
+bag = "null"
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "a twilio bag without an origin is refused"
+bag = { variant = "twilio", signing_secret = { env = "X" } }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "a twilio origin with a path is refused"
+bag = { variant = "twilio", origin = "wss://edge.example.com/", signing_secret = { env = "X" } }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "a standard-webhooks bag with an origin is refused"
+bag = { variant = "standard-webhooks", origin = "https://x", signing_secret = { env = "X" } }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "a negative tolerance is refused"
+bag = { variant = "standard-webhooks", tolerance_secs = -1, signing_secret = { env = "X" } }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "an unknown variant is refused"
+bag = { variant = "stripe", signing_secret = { env = "X" } }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "a bag without a secret is refused"
+bag = { variant = "standard-webhooks" }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "an empty literal secret is refused"
+bag = { variant = "standard-webhooks", signing_secret = "" }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "a literal secret that is not base64 is refused"
+bag = { variant = "standard-webhooks", signing_secret = "whsec_%%%" }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "a blank literal twilio secret is refused"
+bag = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = " " }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "a numeric twilio secret is refused"
+bag = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = 5 }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw" }]
+
+[[migrate]]
+name = "a standard-webhooks secret that is no key refuses"
+bag = { variant = "standard-webhooks", subject = "conformance-sender", signing_secret = { env = "WEBHOOK_SECRET" } }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "whsec_%%%" }]
+
+[[migrate]]
+name = "a blank standard-webhooks secret refuses"
+bag = { variant = "standard-webhooks", subject = "conformance-sender", signing_secret = { env = "WEBHOOK_SECRET" } }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "   " }]
+
+[[migrate]]
+name = "an empty twilio secret refuses"
+bag = { variant = "twilio", origin = "wss://edge.example.com", signing_secret = { env = "TWILIO_AUTH_TOKEN" } }
+expect = { refused = "R_CONFIG" }
+[migrate.needs]
+secrets = [{ pointer = "/signing_secret", value = "" }]

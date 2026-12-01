@@ -15,20 +15,23 @@ description = "The webhook-signature auth mechanism: an inbound request authenti
 # This crate's own source stays `forbid(unsafe_code)`.
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's runtime busbar dependency is busbar-plugin-abi alone (IF 15 rule 1a),
+# DEPENDENCY POLICY. A plugin's busbar dependency is busbar-plugin-sdk alone,
 # plus the third-party crates it needs to do its job: JSON settings, and base64 for the signature tags
 # and the Standard Webhooks key. The MACs and digests are the host's (`HostExt`), so no crypto crate;
 # the twilio form body is decoded by the crate's own strict pass. Every version is the workspace
 # table's (busbar's at the pin).
+[features]
+# Test-only (`[workspace.metadata.busbar] test-only-features`): the SDK host side the plugin crate's wire golden
+# recorder drives this image over. Never in a release build.
+golden = ["busbar-plugin-sdk/host"]
+
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 base64 = { workspace = true }
 # The settings document is read with sonic-rs (DEP-3), at boot only.
 sonic-rs = { workspace = true }
 
 [dev-dependencies]
-# Schema validation in tests, through testing/settings/integer_token.rs only (no test names serde_json).
-jsonschema = { workspace = true }
 # The independent reference the form decoder is checked against: `form_urlencoded`'s parse, behind a
 # strict-escape and UTF-8 check that decodes with `percent-encoding` (the crate it is built on).
 form_urlencoded = { workspace = true }

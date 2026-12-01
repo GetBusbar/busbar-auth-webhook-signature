@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The settled data-format stack (DEP-3): the runtime reads full JSON with sonic-rs. No manifest row
-//! and no source names serde_json (`jsonschema` may still pull it in transitively).
+//! and no source names serde_json.
 
 use std::path::Path;
 
