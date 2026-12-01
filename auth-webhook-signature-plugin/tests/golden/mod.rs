@@ -5,8 +5,8 @@
 //! repository does not link): drives the linked image through its real entries, the crossings core makes, and
 //! records every answer byte for byte, one line per crossing: `<label> <status> <hex>`. Equal transcripts are
 //! identical wire bytes. NEEDs are answered by the caller (`answer` builds one NEED_RES block); each step is
-//! recorded. Host crypto is a deterministic stand-in (see `Fixed`): a transcript never depends on keys or
-//! randomness, and a test can build the digest a setting must hold by hand.
+//! recorded. Host crypto is a deterministic stand-in (see `Fixed`): a transcript never depends on randomness,
+//! every MAC depends on all of its key and message, and a test builds each signature with the same [`fixed`].
 
 use std::fmt::Write as _;
 
@@ -15,24 +15,51 @@ use busbar_plugin_sdk::ffi::header::OPEN_DRY_RUN;
 use busbar_plugin_sdk::ffi::host::{OpenAnswer, OutLease, Resumed};
 use busbar_plugin_sdk::ffi::image::Admitted;
 use busbar_plugin_sdk::ffi::LinkedPlugin;
-use busbar_plugin_sdk::host::{alg, Host};
+use busbar_plugin_sdk::host::{alg, crypto_status, Host};
 use busbar_plugin_sdk::host_side::entry;
 use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
 use busbar_plugin_sdk::host_side::watch::{ENTRY_DESCRIBE, ENTRY_OPEN, ENTRY_RESUME};
 use busbar_plugin_sdk::records::tag;
 use busbar_plugin_sdk::types::{Bytes, Pair, Slice, Status, Str};
 
-/// Deterministic host crypto: a digest or MAC of N bytes is `key ‖ data` cut or zero-padded to N (SHA-256 of
-/// "tok" is `746f6b` then 29 zero bytes); a signature verifies when it equals the message; random bytes are 0x5a;
-/// a signature is the message.
+/// Deterministic host crypto: a digest or MAC of N bytes is [`fixed`] of `key ‖ data` (a keyed fold, so every
+/// input byte moves every output byte); a signature verifies when it equals the message; random bytes are 0x5a;
+/// a signature is the message. A digest or MAC whose key or input holds [`CRYPTO_FAIL`] is the backend failing
+/// (`crypto_status::RNG`), so a call can drive the crypto-error class.
 struct Fixed;
 
-fn fixed(len: usize, parts: &[&[u8]]) -> Vec<u8> {
-    let mut out: Vec<u8> = parts.concat();
-    out.resize(len, 0);
+/// The bytes that make the stand-in crypto fail when they appear in a key or an input.
+pub const CRYPTO_FAIL: &[u8] = b"crypto-fail";
+
+/// The stand-in digest or MAC: `len` bytes folded from every byte of `parts`, in order (FNV-1a over the
+/// input, then one more round per output byte). Not a real hash; deterministic, and a change to any input byte
+/// changes the output. The test signs with this same function.
+pub fn fixed(len: usize, parts: &[&[u8]]) -> Vec<u8> {
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut state: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in parts.iter().flat_map(|part| part.iter()) {
+        state = (state ^ u64::from(*b)).wrapping_mul(PRIME);
+    }
+    let mut out = Vec::with_capacity(len);
+    let mut round: u64 = 0;
+    while out.len() < len {
+        round += 1;
+        state = (state ^ round).wrapping_mul(PRIME);
+        state ^= state >> 29;
+        out.push(state.to_be_bytes()[0]);
+    }
     out
 }
 
+/// Whether the stand-in fails for `parts`: one of them holds [`CRYPTO_FAIL`].
+fn fails(parts: &[&[u8]]) -> bool {
+    parts.iter().any(|part| {
+        part.windows(CRYPTO_FAIL.len())
+            .any(|window| window == CRYPTO_FAIL)
+    })
+}
+
+/// The output length of a digest or MAC alg; `None` = not one.
 fn out_len(alg_id: u32) -> Option<usize> {
     match alg_id {
         alg::SHA256 | alg::HMAC_SHA256 | alg::PBKDF2_HMAC_SHA256 => Some(32),
@@ -47,6 +74,9 @@ fn out_len(alg_id: u32) -> Option<usize> {
 impl HostCrypto for Fixed {
     fn crypto(r: &Req<'_>) -> CryptoOut {
         match out_len(r.alg) {
+            Some(_) if fails(&[r.key, r.data]) => {
+                CryptoOut::written(0, |_| Err(crypto_status::RNG))
+            }
             Some(n) => {
                 let bytes = fixed(n, &[r.key, r.data]);
                 CryptoOut::written(n, |o| {
@@ -70,6 +100,9 @@ impl HostCrypto for Fixed {
     fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> Result<[u8; 32], u32> {
         let mut all = vec![key];
         all.extend_from_slice(parts);
+        if fails(&all) {
+            return Err(crypto_status::RNG);
+        }
         let mut out = [0; 32];
         out.copy_from_slice(&fixed(32, &all));
         Ok(out)
@@ -144,10 +177,12 @@ fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
 }
 /// One crossing of an auth transcript.
 pub enum AuthCall<'a> {
-    /// The sync `verify` over an `AuthReq` view: method, path, authority, headers, body, issued, flags, now_s.
+    /// The sync `verify` over an `AuthReq` view: method, path, query (without `?`), authority, headers, body,
+    /// issued, flags, now_s.
     Verify {
         method: &'a str,
         path: &'a str,
+        query: &'a str,
         authority: &'a str,
         headers: &'a [(&'a str, &'a [u8])],
         body: &'a [u8],
@@ -214,6 +249,7 @@ pub fn auth(
         let AuthCall::Verify {
             method,
             path,
+            query,
             authority,
             headers,
             body,
@@ -233,7 +269,7 @@ pub fn auth(
             _r: 0,
             method: Str::new(method),
             path: Str::new(path),
-            query: Str::new(""),
+            query: Str::new(query),
             authority: Str::new(authority),
             headers: Slice::new(&pairs),
             peer: Str::new("192.0.2.7"),

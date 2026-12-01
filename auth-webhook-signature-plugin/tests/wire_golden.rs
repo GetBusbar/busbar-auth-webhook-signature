@@ -4,33 +4,41 @@
 //! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
 //! image (describe, check, open with and without a secret NEED, every verify: each variant's admitted request and
 //! each refusal) was recorded from the image before its port to the typed interface, and the image must answer
-//! exactly it. A changed byte fails here with the transcript. Host crypto is the recorder's stand-in: a MAC of N
-//! bytes is `key ‖ message` cut or zero-padded to N, so each test signature is built here the same way.
+//! exactly it. A changed byte fails here with the transcript. Host crypto is the recorder's stand-in
+//! (`golden::fixed`, a keyed fold over every byte of `key ‖ message`), so each test signature is built here with
+//! that same function, and a signature over any other message or key does not verify.
 
 mod golden;
 
 use busbar_plugin_sdk::need::{need_status, op};
-use golden::{need_res, AuthCall};
+use golden::{fixed, need_res, AuthCall, CRYPTO_FAIL};
 
 const NOW: u64 = 1_700_000_000;
-
-fn fixed(len: usize, parts: &[&[u8]]) -> Vec<u8> {
-    let mut out = parts.concat();
-    out.resize(len, 0);
-    out
-}
 
 fn b64(bytes: &[u8]) -> Vec<u8> {
     b64_encode(bytes).into_bytes()
 }
 
-/// A verify call. A macro, not a fn: the header slice literal stays a field of the struct literal in the
-/// `let calls = [...]` initializer, so its temporary lives as long as `calls`.
+/// Lower-case hex.
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::new();
+    for b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0xf)]));
+    }
+    out
+}
+
+/// A verify call, to `/hook` with no query unless `at path, query;` leads. A macro, not a fn: the header slice
+/// literal stays a field of the struct literal in the `let calls = [...]` initializer, so its temporary lives as
+/// long as `calls`.
 macro_rules! call {
-    ($method:expr, $headers:expr, $body:expr $(,)?) => {
+    (at $path:expr, $query:expr; $method:expr, $headers:expr, $body:expr $(,)?) => {
         AuthCall::Verify {
             method: $method,
-            path: "/hook",
+            path: $path,
+            query: $query,
             authority: "edge.example",
             headers: $headers,
             body: $body,
@@ -38,6 +46,9 @@ macro_rules! call {
             flags: 0,
             now_s: NOW,
         }
+    };
+    ($method:expr, $headers:expr, $body:expr $(,)?) => {
+        call!(at "/hook", ""; $method, $headers, $body)
     };
 }
 
@@ -53,6 +64,20 @@ fn twilio(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
     let post = sig(b"https://hooks.example/hooka1b2");
     let wrong = sig(b"https://hooks.example/other");
     let big = vec![b'a'; 1_048_577];
+    // Well-formed (base64 of 20 bytes) but not the MAC: a wrong key, and all zeros.
+    let wrong_key = b64(&fixed(20, &[b"tox", b"https://hooks.example/hook"]));
+    let zeros = b64(&[0; 20]);
+    // Signed under the explicit-port spelling of the origin only.
+    let port = sig(b"https://hooks.example:443/hook");
+    // bodySHA256: the URL carries the body's SHA-256 (the stand-in's), and the signature covers that URL.
+    let json = br#"{"x":1}"#;
+    let digest = format!("bodySHA256={}", hex(&fixed(32, &[b"", json])));
+    let digest_sig = sig(format!("https://hooks.example/hook?{digest}").as_bytes());
+    let stale_digest = format!("bodySHA256={}", hex(&fixed(32, &[b"", b"{}"])));
+    let stale_sig = sig(format!("https://hooks.example/hook?{stale_digest}").as_bytes());
+    // One pair more than MAX_FORM_PAIRS (1024).
+    let pairs = b"a=1&".repeat(1025);
+    let crypto_path = format!("/{}", String::from_utf8_lossy(CRYPTO_FAIL));
     let calls = [
         call!("GET", &[("x-twilio-signature", &get)], b""),
         call!("get", &[("X-Twilio-Signature", &get)], b""),
@@ -66,6 +91,13 @@ fn twilio(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
         call!("GET", &[], b""),
         call!("GET", &[("webhook-id", b"x")], b""),
         call!("POST", &[("x-twilio-signature", &post)], &big),
+        call!("GET", &[("x-twilio-signature", &wrong_key)], b""),
+        call!("GET", &[("x-twilio-signature", &zeros)], b""),
+        call!("GET", &[("x-twilio-signature", &port)], b""),
+        call!(at "/hook", &digest; "POST", &[("x-twilio-signature", &digest_sig)], json),
+        call!(at "/hook", &stale_digest; "POST", &[("x-twilio-signature", &stale_sig)], json),
+        call!("POST", &[("x-twilio-signature", &post)], &pairs),
+        call!(at &crypto_path, ""; "GET", &[("x-twilio-signature", &get)], b""),
     ];
     golden::auth(
         &busbar_auth_webhook_signature::PLUGIN,
@@ -90,6 +122,9 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
     let list = [b"v2,AAAA ".to_vec(), good.clone()].concat();
     let v2 = [b"v2,".to_vec(), good[3..].to_vec()].concat();
     let big = vec![b'a'; 1_048_577];
+    // The host MAC fails over this body (the stand-in fails on CRYPTO_FAIL): the crypto-error class.
+    let failing = [br#"{""#.as_slice(), CRYPTO_FAIL, br#"":1}"#].concat();
+    let failing_sig = standard_sig(b"msg_1", &ts, &failing);
     let t = ts.as_bytes();
     let calls = [
         call!(
@@ -196,6 +231,15 @@ fn standard(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
                 ("webhook-signature", &good),
             ],
             &big,
+        ),
+        call!(
+            "POST",
+            &[
+                ("webhook-id", b"msg_1"),
+                ("webhook-timestamp", t),
+                ("webhook-signature", &failing_sig),
+            ],
+            &failing,
         ),
     ];
     golden::auth(
