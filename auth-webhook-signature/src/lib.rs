@@ -32,8 +32,8 @@
 //! secret is a new instance holding the new key alone, so the old secret stops verifying at the swap.
 //!
 //! The MACs and digests are the host's (`HostExt`); the crate holds no `unsafe`.
-
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
 // busbar:request-path
