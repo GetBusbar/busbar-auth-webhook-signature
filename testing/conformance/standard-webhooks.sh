@@ -115,7 +115,7 @@ if [ "$subject_rc" -eq 0 ] && [ "$total $passed $failed" = '3 3 0' ] &&
 fi
 jq -n --arg revision "$revision" --arg control "$control" --arg negative "$negative" \
     --argjson passed "$passed" --argjson failed "$failed" '
-    {schema:"busbar.conformance.report/1", kind:"third-party", origin:"third-party",
+    {schema:"busbar.conformance.report/1", kind:"conformance", origin:"third-party",
      suite:{name:"Standard Webhooks v1 verifier vectors", version:"v1", commit:$revision},
      total:3, passed:$passed, failed:$failed, skipped:(3-$passed-$failed),
      controls:{control:$control, negative_control:$negative}}' > "$out/report.json"
