@@ -1,1 +1,2 @@
+kind-auth	sh .busbar-kind-suite
 standard-webhooks-v1	sh testing/conformance/standard-webhooks.sh
