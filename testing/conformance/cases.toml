@@ -1,5 +1,5 @@
 # Conformance cases for busbar-auth-webhook-signature (format busbar.conformance.cases/1), run in CI by
-# busbar-plugin-conformance against the built image. Signatures are computed independently of the code under test
+# busbar-plugin-conformance (busbar-release's runner) against the built image. Signatures are computed independently of the code under test
 # (openssl HMAC-SHA1 for Twilio, HMAC-SHA256 for Standard Webhooks) except the two published vectors, which are the
 # vendors' own constants. Converted from the former busbar-plugin-test suite (auth-webhook-signature-plugin/tests/suite.rs).
 format = "busbar.conformance.cases/1"
