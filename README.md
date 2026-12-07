@@ -46,9 +46,9 @@ Variants:
   through `bodySHA256`), in `X-Twilio-Signature`. A GET or HEAD (a Media Streams upgrade) signs the URL
   alone, so one that carries a body is rejected. A form body may carry at most 1024 non-empty
   `name=value` pairs, far above what Twilio sends. The verifier checks the pair count before allocating
-  buffers for the form and decodes it once if it fits the limit. Each verifier instance can retain
-  up to 64 sets of scratch buffers for reuse, with up to 64 KiB each for the signed message and
-  decoded form, plus space for the bounded list of parameter spans.
+  buffers for the form and decodes it once if it fits the limit. Each worker thread keeps at
+  most one set of scratch buffers for reuse, with up to 64 KiB each for the signed message and decoded
+  form, plus space for the bounded list of parameter spans. A kept set is wiped after every call.
 * `standard-webhooks`: the Standard Webhooks specification, HMAC-SHA256 over `id.timestamp.body`, in
   `webhook-id`, `webhook-timestamp` and `webhook-signature`. Senders must use nonempty
   `webhook-id` values without ASCII periods (`.`).
