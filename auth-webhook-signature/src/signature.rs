@@ -120,6 +120,19 @@ impl Scratch {
     }
 }
 
+#[cfg(test)]
+impl Scratch {
+    /// Grow the message buffer to hold at least `n` bytes.
+    pub(crate) fn warm(&mut self, n: usize) {
+        self.message.reserve(n);
+    }
+
+    /// The message buffer's capacity.
+    pub(crate) fn capacity(&self) -> usize {
+        self.message.capacity()
+    }
+}
+
 /// One decoded form parameter: the byte offsets of its name, value, and end. Decoding never
 /// increases the input length, so the body limit bounds all three offsets.
 #[derive(Clone, Copy)]

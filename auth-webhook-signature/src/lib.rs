@@ -86,6 +86,10 @@ mod replay_key_tests;
 #[path = "tests/refusal_tests.rs"]
 mod refusal_tests;
 
+#[cfg(test)]
+#[path = "tests/scratch_tests.rs"]
+mod scratch_tests;
+
 /// The header a `twilio` signature is presented in (matched ASCII case-insensitively).
 const TWILIO_SIGNATURE_HEADER: &str = "x-twilio-signature";
 /// The Standard Webhooks message id header.
