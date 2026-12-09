@@ -106,24 +106,17 @@ fn standard_wire() -> String {
     let good = [b"v1,".to_vec(), b64(&mac)].concat();
     let bad = [b"v1,".to_vec(), b64(&fixed(32, &[b"k", b"other"]))].concat();
     let t = ts.as_bytes();
-    let calls = [
-        call(
-            &[
-                ("webhook-id", b"msg_1"),
-                ("webhook-timestamp", t),
-                ("webhook-signature", &good),
-            ],
-            body,
-        ),
-        call(
-            &[
-                ("webhook-id", b"msg_1"),
-                ("webhook-timestamp", t),
-                ("webhook-signature", &bad),
-            ],
-            body,
-        ),
+    let good_headers: [(&str, &[u8]); 3] = [
+        ("webhook-id", b"msg_1"),
+        ("webhook-timestamp", t),
+        ("webhook-signature", &good),
     ];
+    let bad_headers: [(&str, &[u8]); 3] = [
+        ("webhook-id", b"msg_1"),
+        ("webhook-timestamp", t),
+        ("webhook-signature", &bad),
+    ];
+    let calls = [call(&good_headers, body), call(&bad_headers, body)];
     golden::auth(
         &busbar_auth_webhook_signature::PLUGIN,
         STANDARD,
@@ -134,7 +127,8 @@ fn standard_wire() -> String {
 
 fn twilio_wire() -> String {
     let sig = b64(&fixed(20, &[b"tok", b"https://hooks.example/hook"]));
-    let calls = [call(&[("x-twilio-signature", &sig)], b"")];
+    let headers: [(&str, &[u8]); 1] = [("x-twilio-signature", &sig)];
+    let calls = [call(&headers, b"")];
     golden::auth(
         &busbar_auth_webhook_signature::PLUGIN,
         TWILIO,
