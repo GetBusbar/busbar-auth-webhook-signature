@@ -7,10 +7,6 @@
 //! and `webhook-timestamp` lines, a Twilio identity strips nothing more, and a refused signature carries no
 //! identity, no strip and never echoes the presented signature.
 
-#[allow(
-    dead_code,
-    reason = "the shared golden recorder serves several test files; this one drives only verify"
-)]
 mod golden;
 
 use golden::{fixed, AuthCall};

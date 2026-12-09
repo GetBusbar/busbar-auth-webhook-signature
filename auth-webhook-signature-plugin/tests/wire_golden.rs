@@ -11,7 +11,8 @@
 mod golden;
 
 use busbar_plugin_sdk::need::{need_status, op};
-use golden::{fixed, need_res, AuthCall, CRYPTO_FAIL};
+use busbar_plugin_sdk::records::tag;
+use golden::{fixed, AuthCall, CRYPTO_FAIL};
 
 const NOW: u64 = 1_700_000_000;
 
@@ -309,5 +310,42 @@ fn b64_encode(bytes: &[u8]) -> String {
             }
         }
     }
+    out
+}
+
+/// One NEED_RES record as core's need router writes it: `op`, `status`, `a`, data0, then data1's header pairs (a
+/// non-OK answer carries only its status). Every field native-endian, the record padded to 8.
+fn need_res(op: u32, status: u32, a: u64, data0: &[u8], pairs1: &[(&str, &[u8])]) -> Vec<u8> {
+    let ok = status == 0;
+    let mut data1 = Vec::new();
+    for (name, value) in pairs1.iter().filter(|_| ok) {
+        let body = 8 + name.len() + value.len();
+        data1.extend_from_slice(&tag::PAIR.to_ne_bytes());
+        data1.extend_from_slice(&[0, 0]);
+        data1.extend_from_slice(&(body as u32).to_ne_bytes());
+        data1.extend_from_slice(&(name.len() as u32).to_ne_bytes());
+        data1.extend_from_slice(&[0; 4]);
+        data1.extend_from_slice(name.as_bytes());
+        data1.extend_from_slice(value);
+        data1.resize(data1.len().next_multiple_of(8), 0);
+    }
+    let (a, data0) = if ok { (a, data0) } else { (0, &[][..]) };
+    let mut out = Vec::new();
+    out.extend_from_slice(&tag::NEED_RES.to_ne_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&((40 + data0.len() + data1.len()) as u32).to_ne_bytes());
+    for word in [op, status] {
+        out.extend_from_slice(&word.to_ne_bytes());
+    }
+    for word in [a, 0] {
+        out.extend_from_slice(&word.to_ne_bytes());
+    }
+    for len in [data0.len(), data1.len()] {
+        out.extend_from_slice(&(len as u32).to_ne_bytes());
+    }
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(data0);
+    out.extend_from_slice(&data1);
+    out.resize(out.len().next_multiple_of(8), 0);
     out
 }
