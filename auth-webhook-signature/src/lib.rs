@@ -86,6 +86,10 @@ mod replay_key_tests;
 #[path = "tests/refusal_tests.rs"]
 mod refusal_tests;
 
+#[cfg(test)]
+#[path = "tests/scratch_tests.rs"]
+mod scratch_tests;
+
 /// The header a `twilio` signature is presented in (matched ASCII case-insensitively).
 const TWILIO_SIGNATURE_HEADER: &str = "x-twilio-signature";
 /// The Standard Webhooks message id header.
@@ -112,8 +116,10 @@ fn exceeds_stated_bound(len: usize) -> bool {
     !u64::try_from(len).is_ok_and(|len| len <= MAX_SIGNED_BODY)
 }
 
-/// The most idle verification buffer sets a verifier keeps: past it, a set is dropped when its call ends.
-const MAX_SPARE: usize = 64;
+thread_local! {
+    /// This thread's idle `twilio` verification buffers ([`signature::Scratch`]), lent to one call at a time.
+    static SCRATCH: std::cell::Cell<Option<signature::Scratch>> = const { std::cell::Cell::new(None) };
+}
 
 /// The most bytes a replay claim key may have (IF §8.3 `ReplayRec`).
 pub(crate) const MAX_REPLAY_KEY: usize = 256;
@@ -414,8 +420,6 @@ pub(crate) struct WebhookSignature {
     /// The settings `open` was given, when they held a literal secret: answered once by `settled`
     /// (which takes them, so they are wiped as soon as core has them), never read otherwise.
     older: Mutex<Option<SecureVec>>,
-    /// `twilio` only: the verification buffers not in use ([`signature::Scratch`]), lent one per call.
-    spare: Mutex<Vec<signature::Scratch>>,
 }
 
 impl WebhookSignature {
@@ -546,28 +550,46 @@ impl WebhookSignature {
             Some(body)
         };
         let alt_origin = self.alt_origin.as_deref().map(str::as_bytes);
-        let mut scratch = self
-            .spare
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
-            .unwrap_or_default();
-        let verified = signature::twilio_verify(
-            h,
-            &self.key,
-            &url,
-            alt_origin,
-            &signature::Sent { form, presented },
-            &mut scratch,
-            out,
-        );
+        self.with_scratch(|scratch| {
+            signature::twilio_verify(
+                h,
+                &self.key,
+                &url,
+                alt_origin,
+                &signature::Sent { form, presented },
+                scratch,
+                out,
+            )
+        })
+    }
+
+    /// Run `run` with this thread's verification buffer set, kept between calls while it is small
+    /// enough to keep. The set is the thread's own, taken out for the call and put back after it: no
+    /// lock is taken, and a verification on another thread never waits on this one. A kept set is wiped first: it
+    /// outlives the instance, and no request's data may stay behind in it.
+    fn with_scratch<R>(&self, run: impl FnOnce(&mut signature::Scratch) -> R) -> R {
+        let mut scratch = SCRATCH.take().unwrap_or_default();
+        let verified = run(&mut scratch);
         if scratch.keepable() {
-            let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
-            if spare.len() < MAX_SPARE {
-                spare.push(scratch);
-            }
+            scratch.wipe();
+            SCRATCH.set(Some(scratch));
         }
         verified
+    }
+
+    /// A `twilio` verifier with a one-byte key and no other settings (the scratch guard's form).
+    #[cfg(test)]
+    pub(crate) fn twilio_scratch_verifier() -> Self {
+        Self {
+            variant: Variant::Twilio,
+            origin: String::new(),
+            alt_origin: None,
+            tolerance_secs: DEFAULT_TOLERANCE_SECS,
+            subject: String::new(),
+            key: SecureVec::from(&b"k"[..]),
+            handle: None,
+            older: Mutex::new(None),
+        }
     }
 
     /// Refusal context uses only the public configured identity, escaped as text, and the static
@@ -627,7 +649,6 @@ impl Plugin for WebhookSignature {
             key,
             handle,
             older: Mutex::new(older),
-            spare: Mutex::new(Vec::new()),
         })
     }
 

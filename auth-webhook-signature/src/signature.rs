@@ -7,8 +7,8 @@
 //! `Digest::ct_eq`. The Standard Webhooks message is handed to the host as parts (`HostExt::hmac_parts_into`,
 //! core 3.0), so the body is MACed where it lies and never copied. The Twilio message is not a
 //! concatenation of request bytes (its parameters are decoded, sorted and deduplicated), so it is built
-//! once in scratch buffers that hold request data. Each verifier instance can retain up to 64
-//! bounded sets of these buffers for reuse.
+//! once in scratch buffers that hold request data. Each thread keeps at most one bounded set of these
+//! buffers for reuse, wiped after every call.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -100,7 +100,7 @@ impl Drop for Tag {
 pub(crate) const MAX_FORM_PAIRS: usize = 1024;
 
 /// The buffers one `twilio` verification builds in: the signed message, the decoded form bytes and the
-/// parameters' spans in them. A verifier reuses a set when one is available. Before building the
+/// parameters' spans in them. A call reuses its thread's set when one is kept. Before building the
 /// message it resets the buffer lengths, and the buffers can grow as needed. The body is bounded by
 /// `MAX_SIGNED_BODY` and the parameter count by [`MAX_FORM_PAIRS`].
 #[derive(Default)]
@@ -117,6 +117,31 @@ impl Scratch {
     /// Whether this scratch is small enough to keep for the next call.
     pub(crate) fn keepable(&self) -> bool {
         self.message.capacity().max(self.decoded.capacity()) <= Self::KEEP
+    }
+
+    /// Zero both byte buffers over their whole capacity (a shorter rebuild leaves an earlier one's tail past the
+    /// length) and empty the set.
+    pub(crate) fn wipe(&mut self) {
+        for buf in [&mut self.message, &mut self.decoded] {
+            buf.clear();
+            buf.resize(buf.capacity(), 0);
+            std::hint::black_box(buf.as_slice());
+            buf.clear();
+        }
+        self.spans.clear();
+    }
+}
+
+#[cfg(test)]
+impl Scratch {
+    /// Grow the message buffer to hold at least `n` bytes.
+    pub(crate) fn warm(&mut self, n: usize) {
+        self.message.reserve(n);
+    }
+
+    /// The message buffer's capacity.
+    pub(crate) fn capacity(&self) -> usize {
+        self.message.capacity()
     }
 }
 

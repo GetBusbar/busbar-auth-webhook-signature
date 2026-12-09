@@ -7,11 +7,18 @@ out=${CONFORMANCE_OUT:?}
 row=${CONFORMANCE_SUITE:?}
 runner=${BUSBAR_PLUGIN_CONFORMANCE_BIN:?}
 image=${BUSBAR_PLUGIN_CDYLIB:?}
-fixture=testing/conformance/standard-webhooks-upstream.mjs
 revision=d897a9ffdcbb694d8b7fcfbbe18aba43fe0dbddf
 digest=b14cf85776116f14644f7cc113da82ac89b9ebd453576aa58a4d2cabf0cefd68
-printf '%s  %s\n' "$digest" "$fixture" > "$out/upstream.sha256"
+source="https://raw.githubusercontent.com/standard-webhooks/standard-webhooks/$revision/libraries/javascript/ecosystem-tests/shared/cases.mjs"
+fixture="$out/standard-webhooks-upstream.mjs"
+
+# The upstream file is fetched at its pinned commit, not vendored: its published test-vector
+# signing secret then never sits in this repository. Fail closed on any byte difference.
+curl -fsSL --retry 3 --connect-timeout 30 --max-time 120 --max-filesize 1048576 \
+    -o "$fixture.part" "$source"
+printf '%s  %s\n' "$digest" "$fixture.part" > "$out/upstream.sha256"
 sha256sum -c "$out/upstream.sha256"
+mv "$fixture.part" "$fixture"
 
 # The pinned source is upstream's unmodified libraries/javascript/ecosystem-tests/shared/cases.mjs.
 # Read its fixed v1 fixture as data. The consumer has no signing, challenge or v2a interface.
