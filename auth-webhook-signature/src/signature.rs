@@ -55,6 +55,20 @@ pub(crate) struct Url<'a> {
 /// and is not the signature, exactly as a value that is not base64 is not.
 const TAG_CAP: usize = 64;
 
+/// The byte length of a Twilio HMAC-SHA1 tag.
+const TWILIO_TAG_LEN: usize = 20;
+
+/// The byte length of a Standard Webhooks HMAC-SHA256 tag.
+const STANDARD_WEBHOOKS_TAG_LEN: usize = 32;
+
+/// Zero `bytes`, preventing dead-store elimination.
+fn wipe_bytes(bytes: &mut [u8]) {
+    if !bytes.is_empty() {
+        bytes.fill(0);
+        std::hint::black_box(bytes);
+    }
+}
+
 /// A presented tag, base64-decoded into a stack buffer; what the decode wrote is wiped on drop.
 struct Tag {
     buf: [u8; TAG_CAP],
@@ -119,16 +133,21 @@ impl Scratch {
         self.message.capacity().max(self.decoded.capacity()) <= Self::KEEP
     }
 
-    /// Zero both byte buffers over their whole capacity (a shorter rebuild leaves an earlier one's tail past the
-    /// length) and empty the set.
+    /// Zero the written bytes of both byte buffers and empty the set. Discarded bytes (such as
+    /// duplicate form pairs in [`decode_form`]) are wiped before truncation, so nothing past `len`
+    /// holds request data.
     pub(crate) fn wipe(&mut self) {
-        for buf in [&mut self.message, &mut self.decoded] {
-            buf.clear();
-            buf.resize(buf.capacity(), 0);
-            std::hint::black_box(buf.as_slice());
-            buf.clear();
-        }
+        wipe_bytes(&mut self.message);
+        self.message.clear();
+        wipe_bytes(&mut self.decoded);
+        self.decoded.clear();
         self.spans.clear();
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -217,6 +236,7 @@ fn decode_form(body: &[u8], scratch: &mut Scratch) -> Result<(), &'static str> {
         return Err("too-many-form-pairs");
     }
     let Scratch { decoded, spans, .. } = scratch;
+    wipe_bytes(decoded);
     decoded.clear();
     spans.clear();
     for piece in pieces() {
@@ -235,7 +255,10 @@ fn decode_form(body: &[u8], scratch: &mut Scratch) -> Result<(), &'static str> {
         let end = decoded.len();
         let pair = (&decoded[at..name_end], &decoded[name_end..end]);
         match spans.binary_search_by(|have| param(decoded, *have).cmp(&pair)) {
-            Ok(_) => decoded.truncate(at),
+            Ok(_) => {
+                wipe_bytes(&mut decoded[at..]);
+                decoded.truncate(at);
+            }
             Err(place) => spans.insert(
                 place,
                 Span {
@@ -260,6 +283,7 @@ fn twilio_message<'s>(room: usize, url: &Url<'_>, scratch: &'s mut Scratch) -> &
     // Only distinct, decoded pairs remain in `decoded`, so its length is exactly the
     // form portion of the signed message.
     let query = url.query.map_or(0, |query| query.len() + 1);
+    wipe_bytes(message);
     message.clear();
     message.reserve(room + url.path.len() + query + decoded.len());
     message.resize(room, 0);
@@ -314,15 +338,24 @@ pub(crate) fn twilio_verify(
 ) -> Result<(), Refused> {
     const MISMATCH: Refused = Refused::Reject("twilio-mismatch");
     let Sent { form, presented } = *sent;
-    decode_form(form.unwrap_or_default(), scratch).map_err(Refused::Reject)?;
-    let Some(tag) = Tag::decode(presented.trim_ascii()) else {
+    let Some(tag) =
+        Tag::decode(presented.trim_ascii()).filter(|tag| tag.bytes().len() == TWILIO_TAG_LEN)
+    else {
         return Err(MISMATCH);
     };
+    struct WipeOnExit<'a>(&'a mut Scratch);
+    impl Drop for WipeOnExit<'_> {
+        fn drop(&mut self) {
+            self.0.wipe();
+        }
+    }
+    let guard = WipeOnExit(scratch);
+    decode_form(form.unwrap_or_default(), guard.0).map_err(Refused::Reject)?;
     let room = url
         .origin
         .len()
         .max(alternate_origin.map_or(0, <[u8]>::len));
-    let message = twilio_message(room, url, scratch);
+    let message = twilio_message(room, url, guard.0);
     let mut matched = false;
     let mut mac = Digest::empty();
     for origin in [Some(url.origin), alternate_origin].into_iter().flatten() {
@@ -445,26 +478,20 @@ pub(crate) fn standard_webhooks_verify(
     tolerance_secs: u64,
 ) -> Result<u64, Refused> {
     let (timestamp, ts) = message.validate_metadata(now, tolerance_secs)?;
-    let has_v1 = message
-        .signatures
-        .trim_ascii()
-        .split(|b| *b == b' ')
-        .filter_map(|entry| entry.strip_prefix(b"v1,"))
-        .any(|sig| Tag::decode(sig).is_some());
-    if !has_v1 {
-        return Err(Refused::Reject("bad-signature"));
-    }
-    let signed = standard_parts(message.id, timestamp, message.body);
-    let mut expected = Digest::empty();
-    h.hmac_parts_into(Hash::Sha256, key, &signed, &mut expected)?;
-    let matched = message
+    let mut tags = message
         .signatures
         .trim_ascii()
         .split(|b| *b == b' ')
         .filter_map(|entry| entry.strip_prefix(b"v1,"))
         .filter_map(Tag::decode)
-        .any(|tag| expected.ct_eq(tag.bytes()));
-    if matched {
+        .filter(|tag| tag.bytes().len() == STANDARD_WEBHOOKS_TAG_LEN);
+    let Some(first) = tags.next() else {
+        return Err(Refused::Reject("bad-signature"));
+    };
+    let signed = standard_parts(message.id, timestamp, message.body);
+    let mut expected = Digest::empty();
+    h.hmac_parts_into(Hash::Sha256, key, &signed, &mut expected)?;
+    if expected.ct_eq(first.bytes()) || tags.any(|tag| expected.ct_eq(tag.bytes())) {
         Ok(ts)
     } else {
         Err(Refused::Reject("bad-signature"))

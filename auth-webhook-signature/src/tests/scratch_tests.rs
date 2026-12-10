@@ -197,12 +197,53 @@ fn a_scratch_with_oversized_decoded_is_not_kept() {
     };
     let sent = signature::Sent {
         form: Some(&oversized_form),
-        presented: b"!",
+        // Valid 20-byte base64 tag so verification enters form decoding.
+        presented: b"AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     };
     let mut out = Digest::empty();
     let result = v.with_scratch(|s| {
         signature::twilio_verify(&NoopHost, b"k", &url, None, &sent, s, &mut out)
     });
-    assert!(matches!(result, Err(Refused::Reject("twilio-mismatch"))));
+    assert!(matches!(
+        result,
+        Err(Refused::Crypto(
+            busbar_plugin_sdk::host::CryptoErr::Unavailable
+        ))
+    ));
     v.with_scratch(|s| assert!(s.capacity() < 4096));
+}
+
+/// A malformed or wrong-length Twilio tag is rejected before form decoding, so an oversized body
+/// never grows or evicts the retained scratch.
+#[test]
+fn a_malformed_twilio_tag_does_not_decode_or_evict_scratch() {
+    let v = verifier();
+    v.with_scratch(|s| s.warm(4096));
+    let oversized_form = vec![b'a'; signature::Scratch::KEEP + 1];
+    let url = signature::Url {
+        origin: b"https://example.com",
+        path: b"/hook",
+        query: None,
+    };
+    for presented in [
+        &b"!"[..],
+        b"",
+        b"AAAAAAAAAAAAAAAAAAAAAAAAAA==",                 // 19 bytes
+        b"AAAAAAAAAAAAAAAAAAAAAAAAAAAA",                 // 21 bytes
+        b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", // 32 bytes
+    ] {
+        let sent = signature::Sent {
+            form: Some(&oversized_form),
+            presented,
+        };
+        let mut out = Digest::empty();
+        let result = v.with_scratch(|s| {
+            signature::twilio_verify(&NoopHost, b"k", &url, None, &sent, s, &mut out)
+        });
+        assert!(
+            matches!(result, Err(Refused::Reject("twilio-mismatch"))),
+            "{presented:?}"
+        );
+        v.with_scratch(|s| assert!(s.capacity() >= 4096, "{presented:?}"));
+    }
 }
