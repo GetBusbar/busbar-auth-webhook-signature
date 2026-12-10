@@ -341,7 +341,7 @@ impl ReplayKey {
         &self.bytes[..self.len]
     }
 
-    /// The key as text: every key form is ASCII (a hex or UTF-8 id under an ASCII head).
+    /// The key as UTF-8 text (an ASCII head followed by hex or a UTF-8 id).
     fn as_str(&self) -> &str {
         std::str::from_utf8(self.as_bytes()).unwrap_or_default()
     }
@@ -665,18 +665,14 @@ impl Plugin for WebhookSignature {
     /// secret's position: core writes the literal to a secret file and the reference in its place.
     /// Current settings write nothing.
     fn settled(&self, out: &mut Settled<'_, '_>) -> Result<(), Full> {
-        let older = self
-            .older
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        match older {
-            Some(bag) => {
-                out.config(&bag[..])?;
-                out.core(CoreSection::Lift, "", LIFT_POINTER)
-            }
-            None => Ok(()),
-        }
+        let mut older = self.older.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(bag) = older.as_ref() else {
+            return Ok(());
+        };
+        out.config(&bag[..])?;
+        out.core(CoreSection::Lift, "", LIFT_POINTER)?;
+        *older = None;
+        Ok(())
     }
 
     /// DRY_RUN: the settings shapes `open` takes. A reference is resolved only by `open`. No

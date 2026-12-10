@@ -357,16 +357,18 @@ pub(crate) fn body_sha256_matches(
     body: &[u8],
     expected_hex: &[u8],
 ) -> Result<bool, CryptoErr> {
+    if expected_hex.len() != 64 || !expected_hex.iter().all(u8::is_ascii_hexdigit) {
+        return Ok(false);
+    }
     let mut digest = Digest::empty();
     h.digest_into(Hash::Sha256, body, &mut digest)?;
-    Ok(expected_hex.len() == 64
-        && digest
-            .as_slice()
-            .iter()
-            .copied()
-            .flat_map(hex_pair)
-            .zip(expected_hex)
-            .all(|(want, got)| want == got.to_ascii_lowercase()))
+    Ok(digest
+        .as_slice()
+        .iter()
+        .copied()
+        .flat_map(hex_pair)
+        .zip(expected_hex)
+        .all(|(want, got)| want == got.to_ascii_lowercase()))
 }
 
 /// The signing key of a Standard Webhooks secret (already trimmed): base64, with an optional `whsec_`
@@ -443,6 +445,15 @@ pub(crate) fn standard_webhooks_verify(
     tolerance_secs: u64,
 ) -> Result<u64, Refused> {
     let (timestamp, ts) = message.validate_metadata(now, tolerance_secs)?;
+    let has_v1 = message
+        .signatures
+        .trim_ascii()
+        .split(|b| *b == b' ')
+        .filter_map(|entry| entry.strip_prefix(b"v1,"))
+        .any(|sig| Tag::decode(sig).is_some());
+    if !has_v1 {
+        return Err(Refused::Reject("bad-signature"));
+    }
     let signed = standard_parts(message.id, timestamp, message.body);
     let mut expected = Digest::empty();
     h.hmac_parts_into(Hash::Sha256, key, &signed, &mut expected)?;
