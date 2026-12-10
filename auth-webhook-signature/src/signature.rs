@@ -231,14 +231,23 @@ fn form_decode(piece: &[u8], out: &mut Vec<u8>) -> bool {
 fn decode_form(body: &[u8], scratch: &mut Scratch) -> Result<(), &'static str> {
     const BAD_FORM: &str = "bad-form-body";
     let pieces = || body.split(|b| *b == b'&').filter(|piece| !piece.is_empty());
-    let count = pieces().take(MAX_FORM_PAIRS + 1).count();
-    if count > MAX_FORM_PAIRS {
-        return Err("too-many-form-pairs");
+    let mut count = 0;
+    let mut max_decoded = 0;
+    for piece in pieces() {
+        count += 1;
+        if count > MAX_FORM_PAIRS {
+            return Err("too-many-form-pairs");
+        }
+        max_decoded += piece.len();
     }
     let Scratch { decoded, spans, .. } = scratch;
     wipe_bytes(decoded);
     decoded.clear();
     spans.clear();
+    // Reserve the bounded decoded size while `decoded` is empty so form decoding cannot
+    // reallocate and release an earlier allocation containing unwiped callback bytes.
+    decoded.reserve(max_decoded);
+    spans.reserve(count);
     for piece in pieces() {
         let (name, value) = match piece.iter().position(|b| *b == b'=') {
             Some(at) => (&piece[..at], &piece[at + 1..]),

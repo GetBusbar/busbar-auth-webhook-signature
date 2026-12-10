@@ -846,3 +846,44 @@ fn standard_webhooks_verify_skips_wrong_length_tags_and_computes_hmac_once() {
     ));
     assert_eq!(host.hmac_parts.get(), 1);
 }
+
+#[test]
+fn decode_form_reserves_bounded_decoded_size_before_writing_fields() {
+    // Early decode failure on the first pair still sees the upfront reservation made while empty.
+    let mut scratch = Scratch::default();
+    let bad_first = format!("a=%zz&b={}", "x".repeat(512));
+    assert_eq!(
+        decode_form(bad_first.as_bytes(), &mut scratch),
+        Err("bad-form-body")
+    );
+    assert!(
+        scratch.decoded.capacity() >= 512,
+        "decoded capacity {} must be pre-reserved before writing field bytes",
+        scratch.decoded.capacity()
+    );
+
+    // Repeated duplicate pairs still reserve upfront for the bounded decoded size before writing.
+    let mut dup_scratch = Scratch::default();
+    let pair = "k=1234567890";
+    let repeated = format!("{pair}&").repeat(64);
+    assert_eq!(decode_form(repeated.as_bytes(), &mut dup_scratch), Ok(()));
+    assert!(
+        dup_scratch.decoded.capacity() >= pair.len() * 64,
+        "decoded capacity {} must cover bounded pairs before dedup",
+        dup_scratch.decoded.capacity()
+    );
+
+    // Bodies exceeding MAX_FORM_PAIRS are refused before reserving decoded scratch.
+    let mut over_scratch = Scratch::default();
+    let over = "a=1&".repeat(MAX_FORM_PAIRS + 1);
+    assert_eq!(
+        decode_form(over.as_bytes(), &mut over_scratch),
+        Err("too-many-form-pairs")
+    );
+    assert_eq!(over_scratch.decoded.capacity(), 0);
+
+    // Empty-pairs-only bodies allocate nothing.
+    let mut empty_scratch = Scratch::default();
+    assert_eq!(decode_form(b"&&&&", &mut empty_scratch), Ok(()));
+    assert_eq!(empty_scratch.decoded.capacity(), 0);
+}

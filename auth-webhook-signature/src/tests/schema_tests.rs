@@ -52,3 +52,67 @@ fn settings_schema_states_the_integer_token_profile() {
         Some("unsigned")
     );
 }
+
+/// Extract each negated character class (`[^...]`) from a regex pattern, keeping escapes intact.
+fn negated_classes(pattern: &str) -> Vec<&str> {
+    let bytes = pattern.as_bytes();
+    let mut classes = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' && bytes.get(i + 1) == Some(&b'^') {
+            let start = i;
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b']' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            classes.push(&pattern[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    classes
+}
+
+/// The published Twilio origin regex must exclude brackets everywhere `config::parts` rejects them:
+/// userinfo, inside bracketed hosts, and anywhere in unbracketed hosts (so `https://hooks]` is
+/// refused by the schema just as it is on open).
+#[test]
+fn twilio_origin_schema_pattern_matches_parser_bracket_rules() {
+    let schema = schema();
+    let pattern = schema["allOf"][0]["then"]["properties"]["origin"]["pattern"]
+        .as_str()
+        .expect("twilio origin pattern");
+    let (_, authority_pattern) = pattern
+        .split_once("://")
+        .expect("origin pattern separates scheme and authority");
+    let classes = negated_classes(authority_pattern);
+    assert!(
+        classes.len() >= 3,
+        "expected userinfo, bracketed-host, and unbracketed-host classes: {classes:?}"
+    );
+    for class in &classes {
+        assert!(
+            class.contains(r"\[") && class.contains(r"\]"),
+            "authority class {class} must exclude both `[` and `]` to match config::parts"
+        );
+    }
+    assert!(
+        classes
+            .iter()
+            .any(|class| class.contains('@') && class.contains(r"\[") && class.contains(r"\]")),
+        "bracketed host class must exclude `@`, `[`, and `]`: {classes:?}"
+    );
+    assert!(config::parts("https://hooks]").is_none());
+}

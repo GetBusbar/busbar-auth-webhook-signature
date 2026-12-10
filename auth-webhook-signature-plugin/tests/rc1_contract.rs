@@ -182,3 +182,125 @@ fn a_refused_signature_carries_no_identity_no_strip_and_no_echo() {
     assert!(!contains(&bytes, b"v1,"));
     assert!(!contains(&bytes, b"msg_1"));
 }
+
+#[test]
+fn twilio_refuses_methods_other_than_get_head_and_post() {
+    let hex_lower = |bytes: &[u8]| -> String {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(char::from(DIGITS[usize::from(b >> 4)]));
+            out.push(char::from(DIGITS[usize::from(b & 0xf)]));
+        }
+        out
+    };
+    let sig_form = b64(&fixed(20, &[b"tok", b"https://hooks.example/hooka1b2"]));
+    let json = br#"{"x":1}"#;
+    let digest_query = format!("bodySHA256={}", hex_lower(&fixed(32, &[b"", json])));
+    let digest_msg = format!("https://hooks.example/hook?{digest_query}");
+    let sig_digest = b64(&fixed(20, &[b"tok", digest_msg.as_bytes()]));
+
+    let form_headers: [(&str, &[u8]); 1] = [("x-twilio-signature", &sig_form)];
+    let digest_headers: [(&str, &[u8]); 1] = [("x-twilio-signature", &sig_digest)];
+
+    let calls = [
+        AuthCall::Verify {
+            method: "POST",
+            path: "/hook",
+            query: "",
+            authority: "edge.example",
+            headers: &form_headers,
+            body: b"b=2&a=1",
+            issued: b"",
+            flags: 0,
+            now_s: NOW,
+        },
+        AuthCall::Verify {
+            method: "POST",
+            path: "/hook",
+            query: &digest_query,
+            authority: "edge.example",
+            headers: &digest_headers,
+            body: json,
+            issued: b"",
+            flags: 0,
+            now_s: NOW,
+        },
+        AuthCall::Verify {
+            method: "PUT",
+            path: "/hook",
+            query: "",
+            authority: "edge.example",
+            headers: &form_headers,
+            body: b"b=2&a=1",
+            issued: b"",
+            flags: 0,
+            now_s: NOW,
+        },
+        AuthCall::Verify {
+            method: "PUT",
+            path: "/hook",
+            query: &digest_query,
+            authority: "edge.example",
+            headers: &digest_headers,
+            body: json,
+            issued: b"",
+            flags: 0,
+            now_s: NOW,
+        },
+        AuthCall::Verify {
+            method: "DELETE",
+            path: "/hook",
+            query: "",
+            authority: "edge.example",
+            headers: &form_headers,
+            body: b"b=2&a=1",
+            issued: b"",
+            flags: 0,
+            now_s: NOW,
+        },
+        AuthCall::Verify {
+            method: "PATCH",
+            path: "/hook",
+            query: "",
+            authority: "edge.example",
+            headers: &form_headers,
+            body: b"b=2&a=1",
+            issued: b"",
+            flags: 0,
+            now_s: NOW,
+        },
+        AuthCall::Verify {
+            method: "OPTIONS",
+            path: "/hook",
+            query: "",
+            authority: "edge.example",
+            headers: &form_headers,
+            body: b"b=2&a=1",
+            issued: b"",
+            flags: 0,
+            now_s: NOW,
+        },
+    ];
+    let wire = golden::auth(
+        &busbar_auth_webhook_signature::PLUGIN,
+        TWILIO,
+        &calls,
+        |_| Vec::new(),
+    );
+
+    for admitted in ["verify.0", "verify.1"] {
+        let (status, bytes) = line(&wire, admitted);
+        assert_eq!(status, 0, "{admitted} must be admitted");
+        assert!(frames(&bytes).iter().any(|(tag, _)| *tag == ID_SUBJECT));
+    }
+    for refused in ["verify.2", "verify.3", "verify.4", "verify.5", "verify.6"] {
+        let (status, bytes) = line(&wire, refused);
+        assert_ne!(status, 0, "{refused} must be refused");
+        assert!(frames(&bytes).iter().all(|(tag, _)| *tag != ID_SUBJECT));
+        assert!(
+            contains(&bytes, b"unsupported-method"),
+            "{refused} must report unsupported-method"
+        );
+    }
+}

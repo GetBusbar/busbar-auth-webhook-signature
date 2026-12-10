@@ -520,8 +520,9 @@ impl WebhookSignature {
 
     /// Twilio: a GET or HEAD signs the URL; a POST whose URL carries `bodySHA256` signs the URL and binds
     /// the body by that digest; any other POST signs the URL plus its form parameters, at most
-    /// [`signature::MAX_FORM_PAIRS`] of them. A match writes the SHA-256 of the signed message under
-    /// the configured origin ([`signature::twilio_verify`]), which the replay claim keys on.
+    /// [`signature::MAX_FORM_PAIRS`] of them; any other method is refused. A match writes the SHA-256
+    /// of the signed message under the configured origin ([`signature::twilio_verify`]), which the
+    /// replay claim keys on.
     fn twilio(
         &self,
         h: &impl HostExt,
@@ -541,13 +542,17 @@ impl WebhookSignature {
                 return Err(Refused::Reject("get-with-body"));
             }
             None
-        } else if let Some(digest) = signature::query_param(query, b"bodySHA256") {
-            if !signature::body_sha256_matches(h, body, digest)? {
-                return Err(Refused::Reject("body-digest-mismatch"));
+        } else if method.eq_ignore_ascii_case("POST") {
+            if let Some(digest) = signature::query_param(query, b"bodySHA256") {
+                if !signature::body_sha256_matches(h, body, digest)? {
+                    return Err(Refused::Reject("body-digest-mismatch"));
+                }
+                None
+            } else {
+                Some(body)
             }
-            None
         } else {
-            Some(body)
+            return Err(Refused::Reject("unsupported-method"));
         };
         let alt_origin = self.alt_origin.as_deref().map(str::as_bytes);
         self.with_scratch(|scratch| {
