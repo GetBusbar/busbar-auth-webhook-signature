@@ -29,12 +29,27 @@ pub(crate) fn parts(origin: &str) -> Option<Origin<'_>> {
     if !(scheme_is_valid && authority_is_valid) {
         return None;
     }
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host_port)| host_port);
+    let (userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((userinfo, host_port)) => (Some(userinfo), host_port),
+        None => (None, authority),
+    };
+    if userinfo.is_some_and(|u| u.contains(['[', ']'])) {
+        return None;
+    }
     let host_len = match host_port.strip_prefix('[') {
-        Some(bracketed) => bracketed.find(']').filter(|inside| *inside > 0)? + 2,
-        None => host_port.find(':').unwrap_or(host_port.len()),
+        Some(bracketed) => {
+            let end = bracketed.find(']').filter(|inside| *inside > 0)?;
+            if bracketed[..end].contains('[') {
+                return None;
+            }
+            end + 2
+        }
+        None => {
+            if host_port.contains(['[', ']']) {
+                return None;
+            }
+            host_port.find(':').unwrap_or(host_port.len())
+        }
     };
     let after_host = &host_port[host_len..];
     let port = match after_host.strip_prefix(':') {

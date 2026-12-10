@@ -5,7 +5,7 @@
 //! `PLUGIN` header, exported here as this image's ONE symbol, `busbar_plugin` (`export!`, whose one
 //! `#[unsafe(no_mangle)]` attribute expands inside the SDK crate, so this crate forbids `unsafe_code`,
 //! as does the logic crate, which holds no `unsafe` and exports nothing, so a build that
-//! links it carries no symbol.
+//! links it carries no symbol).
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]

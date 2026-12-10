@@ -485,3 +485,33 @@ fn the_twilio_url_is_also_tried_with_the_default_port_added_or_removed() {
     assert_eq!(toggled("gopher://h.example"), None);
     assert_eq!(toggled("not an origin"), None);
 }
+
+#[test]
+fn twilio_origin_parts_rejects_unmatched_brackets_and_malformed_origins() {
+    for bad in [
+        "https://[user@host]",
+        "https://user[@host",
+        "https://user]@host",
+        "https://user[a]@host",
+        "https://ho[st]",
+        "https://host]",
+        "https://[[::1]]",
+        "https://[a[b]:443",
+        "https://[::1",
+        "https://[]",
+        "://host",
+        "ht tp://host",
+        "no-scheme",
+        "https://",
+        "https://user@",
+        "https://ho st",
+        "https://host\t",
+        "https://host\n",
+        "https://host\x00",
+    ] {
+        assert!(config::parts(bad).is_none(), "{bad:?}");
+    }
+
+    assert!(config::parts("https://[::1]").is_some());
+    assert!(config::parts("https://user@[::1]:443").is_some());
+}
