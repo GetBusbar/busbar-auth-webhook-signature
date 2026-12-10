@@ -91,12 +91,12 @@ The plugin accepts existing base64 secrets that decode to a nonempty key, with a
   alternative is this one is then refused);
 * a signature that verifies yields the configured identity (`subject`). Standard Webhooks also
   requires an ID that follows the grammar above and a timestamp inside the tolerance.
-* anything else, including a partial header set, or a request whose signature covers a body (every
-  `standard-webhooks` delivery, every `twilio` request other than GET or HEAD) that the host did not
-  lend: reject. The client sees one opaque reject. The reject names a short `reason` word (`stale`,
-  `bad-id`, `bad-timestamp`, `bad-signature`, `partial-headers`, `twilio-mismatch`,
-  `body-digest-mismatch`, `bad-form-body`, `too-many-form-pairs`, `get-with-body`, and
-  `body-over-bound` for a body over 1 MiB), which the host writes to the operator's logs; when
+* anything else, including a partial header set, an unsupported Twilio method, or a request whose
+  signature covers a body (every `standard-webhooks` delivery, every `twilio` POST) that the host
+  did not lend: reject. The client sees one opaque reject. The reject names a short `reason` word
+  (`stale`, `bad-id`, `bad-timestamp`, `bad-signature`, `partial-headers`, `twilio-mismatch`,
+  `body-digest-mismatch`, `bad-form-body`, `too-many-form-pairs`, `get-with-body`,
+  `unsupported-method`, and `body-over-bound` for a body over 1 MiB), which the host writes to the operator's logs; when
   the host logs at info the plugin log also records it with `module = "webhook-signature"`, the
   variant and the escaped configured subject. Neither ever carries a signature, secret or body.
 
