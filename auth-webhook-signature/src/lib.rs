@@ -570,8 +570,8 @@ impl WebhookSignature {
     fn with_scratch<R>(&self, run: impl FnOnce(&mut signature::Scratch) -> R) -> R {
         let mut scratch = SCRATCH.take().unwrap_or_default();
         let verified = run(&mut scratch);
+        scratch.wipe();
         if scratch.keepable() {
-            scratch.wipe();
             SCRATCH.set(Some(scratch));
         }
         verified

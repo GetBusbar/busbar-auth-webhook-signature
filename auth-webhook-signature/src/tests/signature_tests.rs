@@ -468,14 +468,25 @@ fn a_form_piece_is_decoded_in_one_strict_pass() {
 
 struct CountingHost {
     digests: std::cell::Cell<usize>,
+    hmacs: std::cell::Cell<usize>,
     hmac_parts: std::cell::Cell<usize>,
+    hmac_parts_ok: bool,
 }
 
 impl CountingHost {
     fn new() -> Self {
         Self {
             digests: std::cell::Cell::new(0),
+            hmacs: std::cell::Cell::new(0),
             hmac_parts: std::cell::Cell::new(0),
+            hmac_parts_ok: false,
+        }
+    }
+
+    fn accepting_hmac_parts() -> Self {
+        Self {
+            hmac_parts_ok: true,
+            ..Self::new()
         }
     }
 }
@@ -510,6 +521,7 @@ impl HostExt for CountingHost {
         _data: &[u8],
         _out: &mut Digest,
     ) -> Result<(), CryptoErr> {
+        self.hmacs.set(self.hmacs.get() + 1);
         Err(CryptoErr::Unavailable)
     }
     fn hmac_parts_into(
@@ -520,7 +532,11 @@ impl HostExt for CountingHost {
         _out: &mut Digest,
     ) -> Result<(), CryptoErr> {
         self.hmac_parts.set(self.hmac_parts.get() + 1);
-        Err(CryptoErr::Rng)
+        if self.hmac_parts_ok {
+            Ok(())
+        } else {
+            Err(CryptoErr::Rng)
+        }
     }
     fn pbkdf2_sha256_into(
         &self,
@@ -691,4 +707,142 @@ fn scratch_wipe_clears_all_buffers_and_spans() {
     assert!(scratch.spans.is_empty());
     assert_eq!(scratch.message.capacity(), message_cap);
     assert_eq!(scratch.decoded.capacity(), decoded_cap);
+}
+
+#[test]
+fn twilio_verify_rejects_malformed_or_wrong_length_tag_before_form_work() {
+    let valid_19 = STANDARD.encode([0u8; 19]);
+    let valid_21 = STANDARD.encode([0u8; 21]);
+    let valid_32 = STANDARD.encode([0u8; 32]);
+    let too_many_pairs = "a=1&".repeat(MAX_FORM_PAIRS + 2);
+    for presented in [
+        b"".as_slice(),
+        b"!!!",
+        valid_19.as_bytes(),
+        valid_21.as_bytes(),
+        valid_32.as_bytes(),
+    ] {
+        for form in [Some(b"a=%zz".as_slice()), Some(too_many_pairs.as_bytes())] {
+            let host = CountingHost::new();
+            let mut scratch = Scratch::default();
+            let mut out = Digest::empty();
+            let sent = Sent { form, presented };
+            assert!(
+                matches!(
+                    twilio_verify(
+                        &host,
+                        b"secret",
+                        &url(),
+                        None,
+                        &sent,
+                        &mut scratch,
+                        &mut out
+                    ),
+                    Err(Refused::Reject("twilio-mismatch"))
+                ),
+                "{presented:?}"
+            );
+            assert_eq!(host.hmacs.get(), 0, "{presented:?}");
+            assert!(scratch.decoded.is_empty());
+            assert!(scratch.message.is_empty());
+            assert_eq!(scratch.decoded.capacity(), 0);
+            assert_eq!(scratch.message.capacity(), 0);
+        }
+    }
+}
+
+#[test]
+fn twilio_verify_wipes_written_scratch_on_early_errors_and_duplicate_pairs() {
+    let valid_20 = STANDARD.encode([0x11u8; TWILIO_TAG_LEN]);
+    let host = CountingHost::new();
+    let mut scratch = Scratch::default();
+    let mut out = Digest::empty();
+
+    // Early form-decode error after writing partial decoded bytes and a duplicate pair.
+    let bad_form = Sent {
+        form: Some(b"a=secret&a=secret&b=%zz"),
+        presented: valid_20.as_bytes(),
+    };
+    assert!(matches!(
+        twilio_verify(
+            &host,
+            b"secret",
+            &url(),
+            None,
+            &bad_form,
+            &mut scratch,
+            &mut out
+        ),
+        Err(Refused::Reject("bad-form-body"))
+    ));
+    assert!(scratch.decoded.is_empty());
+    assert!(scratch.message.is_empty());
+    assert!(scratch.spans.is_empty());
+    assert_eq!(host.hmacs.get(), 0);
+
+    // Valid form with duplicate pairs reaching host HMAC error wipes both decoded and message.
+    let dup_form = Sent {
+        form: Some(b"b=2&a=secret&a=secret&c=3"),
+        presented: valid_20.as_bytes(),
+    };
+    assert!(matches!(
+        twilio_verify(
+            &host,
+            b"secret",
+            &url(),
+            None,
+            &dup_form,
+            &mut scratch,
+            &mut out
+        ),
+        Err(Refused::Crypto(CryptoErr::Unavailable))
+    ));
+    assert_eq!(host.hmacs.get(), 1);
+    assert!(scratch.decoded.is_empty());
+    assert!(scratch.message.is_empty());
+    assert!(scratch.spans.is_empty());
+}
+
+#[test]
+fn standard_webhooks_verify_skips_wrong_length_tags_and_computes_hmac_once() {
+    let b64_0 = format!("v1,{}", STANDARD.encode([]));
+    let b64_20 = format!("v1,{}", STANDARD.encode([1u8; 20]));
+    let b64_31 = format!("v1,{}", STANDARD.encode([2u8; 31]));
+    let b64_33 = format!("v1,{}", STANDARD.encode([3u8; 33]));
+    let b64_64 = format!("v1,{}", STANDARD.encode([4u8; 64]));
+    for signatures in [&b64_0, &b64_20, &b64_31, &b64_33, &b64_64] {
+        let host = CountingHost::new();
+        let message = Message {
+            id: b"msg_1",
+            timestamp: b"1000",
+            body: br#"{"ok":true}"#,
+            signatures: signatures.as_bytes(),
+        };
+        assert!(
+            matches!(
+                standard_webhooks_verify(&host, b"secret", &message, 1000, 300),
+                Err(Refused::Reject("bad-signature"))
+            ),
+            "{signatures}"
+        );
+        assert_eq!(host.hmac_parts.get(), 0, "{signatures}");
+    }
+
+    // Multiple 32-byte v1 tags mixed with non-v1, invalid, and wrong-length entries compute HMAC
+    // exactly once.
+    let t1 = STANDARD.encode([0xaa; STANDARD_WEBHOOKS_TAG_LEN]);
+    let t2 = STANDARD.encode([0xbb; STANDARD_WEBHOOKS_TAG_LEN]);
+    let mixed = format!("v2,{t1} v1,!! {b64_20} v1,{t1} v1,{t2}");
+    let host = CountingHost::accepting_hmac_parts();
+    let message = Message {
+        id: b"msg_1",
+        timestamp: b"1000",
+        body: br#"{"ok":true}"#,
+        signatures: mixed.as_bytes(),
+    };
+    assert!(matches!(
+        standard_webhooks_verify(&host, b"secret", &message, 1000, 300),
+        Err(Refused::Reject("bad-signature"))
+    ));
+    assert_eq!(host.hmac_parts.get(), 1);
 }
