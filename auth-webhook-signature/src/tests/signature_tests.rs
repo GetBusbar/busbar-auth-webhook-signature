@@ -672,3 +672,23 @@ fn standard_webhooks_verify_rejects_missing_v1_without_calling_host_crypto() {
         assert_eq!(host.hmac_parts.get(), 0, "{signatures:?}");
     }
 }
+
+#[test]
+fn scratch_wipe_clears_all_buffers_and_spans() {
+    let mut scratch = Scratch::default();
+    decode_form(b"b=2&a=secret+value", &mut scratch).expect("a form body");
+    let _ = twilio_message(ORIGIN.len(), &url(), &mut scratch);
+    assert!(!scratch.message.is_empty());
+    assert!(!scratch.decoded.is_empty());
+    assert!(!scratch.spans.is_empty());
+
+    let message_cap = scratch.message.capacity();
+    let decoded_cap = scratch.decoded.capacity();
+    scratch.wipe();
+
+    assert!(scratch.message.is_empty());
+    assert!(scratch.decoded.is_empty());
+    assert!(scratch.spans.is_empty());
+    assert_eq!(scratch.message.capacity(), message_cap);
+    assert_eq!(scratch.decoded.capacity(), decoded_cap);
+}
