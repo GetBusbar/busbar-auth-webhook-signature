@@ -465,3 +465,210 @@ fn a_form_piece_is_decoded_in_one_strict_pass() {
         assert_eq!(decode(bad), None, "{bad:?}");
     }
 }
+
+struct CountingHost {
+    digests: std::cell::Cell<usize>,
+    hmac_parts: std::cell::Cell<usize>,
+}
+
+impl CountingHost {
+    fn new() -> Self {
+        Self {
+            digests: std::cell::Cell::new(0),
+            hmac_parts: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl HostExt for CountingHost {
+    fn now_ns(&self) -> u64 {
+        0
+    }
+    fn now_s(&self) -> u64 {
+        0
+    }
+    fn mono_ns(&self) -> u64 {
+        0
+    }
+    fn random<const N: usize>(&self) -> Result<[u8; N], CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn random_vec(&self, _len: usize) -> Result<Vec<u8>, CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn random_into(&self, _buf: &mut [u8]) -> Result<(), CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn digest_into(&self, _h: Hash, _data: &[u8], _out: &mut Digest) -> Result<(), CryptoErr> {
+        self.digests.set(self.digests.get() + 1);
+        Err(CryptoErr::Rng)
+    }
+    fn hmac_into(
+        &self,
+        _h: Hash,
+        _key: &[u8],
+        _data: &[u8],
+        _out: &mut Digest,
+    ) -> Result<(), CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn hmac_parts_into(
+        &self,
+        _h: Hash,
+        _key: &[u8],
+        _parts: &[&[u8]],
+        _out: &mut Digest,
+    ) -> Result<(), CryptoErr> {
+        self.hmac_parts.set(self.hmac_parts.get() + 1);
+        Err(CryptoErr::Rng)
+    }
+    fn pbkdf2_sha256_into(
+        &self,
+        _password: &[u8],
+        _salt: &[u8],
+        _iterations: u32,
+        _out: &mut Digest,
+    ) -> Result<(), CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn hash_stream(&self, _h: Hash) -> Result<busbar_plugin_sdk::host::HashStream<'_>, CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn verify(
+        &self,
+        _sig: busbar_plugin_sdk::host::Sig,
+        _key: busbar_plugin_sdk::host::Key<'_>,
+        _msg: &[u8],
+        _signature: &[u8],
+    ) -> Result<bool, CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn sign(
+        &self,
+        _alg: busbar_plugin_sdk::host::SignAlg,
+        _pkcs8: &[u8],
+        _msg: &[u8],
+    ) -> Result<Vec<u8>, CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn aead_seal(&self, _key: &[u8], _aad: &[u8], _plaintext: &[u8]) -> Result<Vec<u8>, CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn aead_open(
+        &self,
+        _key: &[u8],
+        _nonce: &[u8; 12],
+        _aad: &[u8],
+        _sealed: &[u8],
+    ) -> Result<busbar_plugin_sdk::host::Plaintext, CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn aead_seal_explicit_into(
+        &self,
+        _key: &[u8],
+        _nonce: &[u8; 12],
+        _aad: &[u8],
+        _plaintext: &[u8],
+        _out: &mut Vec<u8>,
+    ) -> Result<(), CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn aead_open_into(
+        &self,
+        _key: &[u8],
+        _nonce: &[u8; 12],
+        _aad: &[u8],
+        _sealed: &[u8],
+        _out: &mut Vec<u8>,
+    ) -> Result<(), CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn aes_ctr_into(
+        &self,
+        _key: &[u8],
+        _iv: &[u8; 16],
+        _data: &[u8],
+        _out: &mut Vec<u8>,
+    ) -> Result<(), CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn rsa_oaep_sha1_encrypt(
+        &self,
+        _public: busbar_plugin_sdk::host::Key<'_>,
+        _plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoErr> {
+        Err(CryptoErr::Unavailable)
+    }
+    fn log(&self, _level: u32, _msg: &str) {}
+    fn log_error(&self, _level: u32, _error: u16, _msg: &str) {}
+    fn log_enabled(&self, _level: u32) -> bool {
+        false
+    }
+    fn deployment_id(&self) -> Option<busbar_plugin_sdk::host::DeploymentId> {
+        None
+    }
+    fn service(
+        &self,
+        _id: u64,
+        _call: &busbar_plugin_sdk::types::Call<'_>,
+        _answer: &mut [u8],
+    ) -> (busbar_plugin_sdk::types::Status, usize) {
+        (busbar_plugin_sdk::types::Status::FAULT, 0)
+    }
+    fn child<'a>(
+        &self,
+        _payload: &'a [u8],
+    ) -> busbar_plugin_sdk::need::need::NeedFut<'a, busbar_plugin_sdk::host::ChildAnswer> {
+        unimplemented!()
+    }
+}
+
+#[test]
+fn body_sha256_matches_rejects_malformed_hex_without_calling_host_crypto() {
+    let short = [b'a'; 63];
+    let long = [b'a'; 65];
+    let mut bad_char = [b'a'; 64];
+    bad_char[0] = b'g';
+    let mut with_space = [b'0'; 64];
+    with_space[32] = b' ';
+
+    for bad in [&b""[..], b"abc", &short, &long, &bad_char, &with_space] {
+        let host = CountingHost::new();
+        assert_eq!(
+            body_sha256_matches(&host, br#"{"x":1}"#, bad),
+            Ok(false),
+            "{bad:?}"
+        );
+        assert_eq!(host.digests.get(), 0, "{bad:?}");
+    }
+}
+
+#[test]
+fn standard_webhooks_verify_rejects_missing_v1_without_calling_host_crypto() {
+    let oversized_b64 = [b"v1,".as_slice(), &[b'A'; 88]].concat();
+    for signatures in [
+        &b""[..],
+        b"   ",
+        b"v2,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        b"v1",
+        b"v1,!!",
+        b"v1,Zg=",
+        &oversized_b64,
+    ] {
+        let host = CountingHost::new();
+        let message = Message {
+            id: b"msg_1",
+            timestamp: b"1000",
+            body: br#"{"ok":true}"#,
+            signatures,
+        };
+        assert!(
+            matches!(
+                standard_webhooks_verify(&host, b"secret", &message, 1000, 300),
+                Err(Refused::Reject("bad-signature"))
+            ),
+            "{signatures:?}"
+        );
+        assert_eq!(host.hmac_parts.get(), 0, "{signatures:?}");
+    }
+}
