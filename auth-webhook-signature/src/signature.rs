@@ -262,22 +262,18 @@ fn decode_form(body: &[u8], scratch: &mut Scratch) -> Result<(), &'static str> {
             return Err(BAD_FORM);
         }
         let end = decoded.len();
-        let pair = (&decoded[at..name_end], &decoded[name_end..end]);
-        match spans.binary_search_by(|have| param(decoded, *have).cmp(&pair)) {
-            Ok(_) => {
-                wipe_bytes(&mut decoded[at..]);
-                decoded.truncate(at);
-            }
-            Err(place) => spans.insert(
-                place,
-                Span {
-                    start: at as u32,
-                    name_end: name_end as u32,
-                    end: end as u32,
-                },
-            ),
-        }
+        spans.push(Span {
+            start: at as u32,
+            name_end: name_end as u32,
+            end: end as u32,
+        });
     }
+    let mut ordered = std::collections::BTreeMap::new();
+    for &span in spans.iter() {
+        ordered.entry(param(decoded, span)).or_insert(span);
+    }
+    spans.clear();
+    spans.extend(ordered.into_values());
     Ok(())
 }
 
@@ -289,12 +285,14 @@ fn twilio_message<'s>(room: usize, url: &Url<'_>, scratch: &'s mut Scratch) -> &
         decoded,
         spans,
     } = scratch;
-    // Only distinct, decoded pairs remain in `decoded`, so its length is exactly the
-    // form portion of the signed message.
+    let form_bytes: usize = spans
+        .iter()
+        .map(|span| (span.end - span.start) as usize)
+        .sum();
     let query = url.query.map_or(0, |query| query.len() + 1);
     wipe_bytes(message);
     message.clear();
-    message.reserve(room + url.path.len() + query + decoded.len());
+    message.reserve(room + url.path.len() + query + form_bytes);
     message.resize(room, 0);
     message.extend_from_slice(url.path);
     if let Some(query) = url.query {
