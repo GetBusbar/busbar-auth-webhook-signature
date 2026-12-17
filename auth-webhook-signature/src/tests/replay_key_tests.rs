@@ -5,6 +5,7 @@
 //! it to claim. The end-to-end answer (the REPLAY record of a verified attempt) is the SDK suite's.
 
 use super::*;
+use crate::door::{digest_replay_key, replay_key, twilio_replay};
 
 const T0: u64 = 1_614_265_330;
 

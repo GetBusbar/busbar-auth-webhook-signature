@@ -473,6 +473,9 @@ struct CountingHost {
     hmacs: std::cell::Cell<usize>,
     hmac_parts: std::cell::Cell<usize>,
     hmac_parts_ok: bool,
+    /// Whether the host logs (at every level); the lines it was given.
+    logs: bool,
+    logged: std::cell::RefCell<Vec<String>>,
 }
 
 impl CountingHost {
@@ -482,6 +485,15 @@ impl CountingHost {
             hmacs: std::cell::Cell::new(0),
             hmac_parts: std::cell::Cell::new(0),
             hmac_parts_ok: false,
+            logs: false,
+            logged: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn logging() -> Self {
+        Self {
+            logs: true,
+            ..Self::new()
         }
     }
 
@@ -617,10 +629,14 @@ impl HostExt for CountingHost {
     ) -> Result<Vec<u8>, CryptoErr> {
         Err(CryptoErr::Unavailable)
     }
-    fn log(&self, _level: u32, _msg: &str) {}
+    fn log(&self, _level: u32, msg: &str) {
+        if self.logs {
+            self.logged.borrow_mut().push(msg.to_owned());
+        }
+    }
     fn log_error(&self, _level: u32, _error: u16, _msg: &str) {}
     fn log_enabled(&self, _level: u32) -> bool {
-        false
+        self.logs
     }
     fn deployment_id(&self) -> Option<busbar_plugin_sdk::host::DeploymentId> {
         None
@@ -641,6 +657,27 @@ impl HostExt for CountingHost {
     }
 }
 
+/// A rejected request's line names the variant, the subject escaped as text and the reason word, one
+/// line per rejection from the thread's reused buffer; nothing is written when the host does not log
+/// at info.
+#[test]
+fn a_rejection_is_logged_only_when_the_host_logs_at_info() {
+    let quiet = CountingHost::new();
+    crate::cold::log_reject(&quiet, "twilio", "s", "twilio-mismatch");
+    assert!(quiet.logged.borrow().is_empty());
+
+    let host = CountingHost::logging();
+    crate::cold::log_reject(&host, "standard-webhooks", "a\"b\n", "bad-signature");
+    crate::cold::log_reject(&host, "twilio", "s", "stale");
+    assert_eq!(
+        *host.logged.borrow(),
+        [
+            r#"webhook-signature: request rejected variant=standard-webhooks subject="a\"b\n" reason=bad-signature"#,
+            r#"webhook-signature: request rejected variant=twilio subject="s" reason=stale"#,
+        ]
+    );
+}
+
 #[test]
 fn body_sha256_matches_rejects_malformed_hex_without_calling_host_crypto() {
     let short = [b'a'; 63];
@@ -658,6 +695,43 @@ fn body_sha256_matches_rejects_malformed_hex_without_calling_host_crypto() {
             "{bad:?}"
         );
         assert_eq!(host.digests.get(), 0, "{bad:?}");
+    }
+}
+
+/// Well-formed `bodySHA256` hex reaches the host digest, and a host failure there is the host's error,
+/// propagated unchanged: never `Ok(false)`, which would answer `body-digest-mismatch`.
+#[test]
+fn body_sha256_matches_propagates_a_host_digest_failure() {
+    for hex in [[b'a'; 64], [b'A'; 64], [b'0'; 64]] {
+        let host = CountingHost::new();
+        assert_eq!(
+            body_sha256_matches(&host, br#"{"x":1}"#, &hex),
+            Err(CryptoErr::Rng),
+            "{hex:?}"
+        );
+        assert_eq!(host.digests.get(), 1, "{hex:?}");
+    }
+}
+
+/// The in-place parameter order is the reference's for every length around the heap's edge cases,
+/// with pairs given in reverse, interleaved and repeated.
+#[test]
+fn form_pairs_are_ordered_and_deduplicated_in_place() {
+    for n in 0..48_usize {
+        let pairs: Vec<String> = (0..n)
+            .rev()
+            .map(|i| format!("k{}={}", i % 7, (i * 5) % 3))
+            .collect();
+        let body = pairs.join("&");
+        let params = form_params(body.as_bytes()).expect("a form body");
+        assert_eq!(
+            twilio(&url(), Some(body.as_bytes())),
+            Ok(twilio_signed_string(
+                &assembled(ORIGIN, PATH, Some(QUERY)),
+                &params
+            )),
+            "{body}"
+        );
     }
 }
 

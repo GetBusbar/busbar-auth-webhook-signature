@@ -3,7 +3,9 @@
 
 use busbar_plugin_sdk::auth;
 
-use super::{exceeds_stated_bound, Fail, Refused, MAX_SIGNED_BODY};
+use super::door::exceeds_stated_bound;
+use super::signature::Refused;
+use super::{Fail, MAX_SIGNED_BODY};
 
 #[test]
 fn rejection_keeps_the_operator_reason() {
