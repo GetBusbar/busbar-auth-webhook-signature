@@ -22,9 +22,11 @@ at the pin); change them there, not here.
 ## This repo tests itself against busbar
 
 Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
-strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests load the
-actual linked door and the freshly built library through the public plugin loader. CI exports the
-absolute library path as `BUSBAR_PLUGIN_CDYLIB`; a missing library fails the tests.
+strict Clippy, dependency checks and this repository's ordinary Rust tests. The Rust wire golden
+and contract tests drive the linked image through its real entries. CI exports the absolute
+library path as `BUSBAR_PLUGIN_CDYLIB`: `auth-webhook-signature-plugin/tests/packaged_image.rs`
+checks that library is this plugin's image (a missing library fails it), and the conformance
+suites in `testing/conformance/suites.tsv` drive it through core's loader.
 
 Keep product assertions in this repository. Exercise both actual loading paths and retain negative
 cases that distinguish a refused input or failed operation from success. There is no shared kind

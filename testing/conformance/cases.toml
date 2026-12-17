@@ -93,7 +93,8 @@ code = "R_CONFIG"
 [open.needs]
 secrets = [{ pointer = "/signing_secret", value = { hex = "ff fe" } }]
 
-# The settings the schema and the parser take or refuse (core judges them: the former schema-vs-parser unit matrix).
+# The settings the parser takes or refuses, judged through the built image's open. Core evaluates no JSON Schema
+# here (see below), so these cases judge the parser only; schema_tests.rs pins the schema's own statements.
 
 [[open]]
 name = "standard-webhooks null members are absent"
@@ -228,6 +229,20 @@ text = 'settings.origin: must be scheme://authority, with no path, query or frag
 [[open]]
 name = "twilio origin https://[] is not scheme://authority"
 settings = '{"variant":"twilio","origin":"https://[]","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
+
+[[open]]
+name = "twilio origin 1://host has no letter-led scheme"
+settings = '{"variant":"twilio","origin":"1://host","signing_secret":{"env":"X"}}'
+expect = "config"
+code = "R_CONFIG"
+text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
+
+[[open]]
+name = "twilio origin https://[user@host] is not scheme://authority"
+settings = '{"variant":"twilio","origin":"https://[user@host]","signing_secret":{"env":"X"}}'
 expect = "config"
 code = "R_CONFIG"
 text = 'settings.origin: must be scheme://authority, with no path, query or fragment'
@@ -891,7 +906,7 @@ body = "{\"test\": 2432232314}"
 expect = { subject = "conformance-sender" }
 
 [[auth.cases]]
-# a delivery 300 s in the future is accepted for 1 s
+# a delivery 300 s old is accepted for 1 s
 method = "POST"
 path = "/v1/webhooks/inbound"
 query = ""
@@ -903,7 +918,7 @@ body = "{\"test\": 2432232314}"
 expect = { subject = "conformance-sender", replay = { key = "standard-webhooks/1614265330/msg_p5jXN8AQM9LWM0D4loKWxJek", ttl_s = 1 } }
 
 [[auth.cases]]
-# a delivery 300 s old is accepted for 601 s
+# a delivery 300 s in the future is accepted for 601 s
 method = "POST"
 path = "/v1/webhooks/inbound"
 query = ""
@@ -999,7 +1014,7 @@ body = ""
 expect = { rejected = "BAD_CREDENTIAL" }
 
 [[auth.cases]]
-# 301 s in the future is refused
+# 301 s old is refused
 method = "POST"
 path = "/v1/webhooks/inbound"
 query = ""
@@ -1011,7 +1026,7 @@ body = "{\"test\": 2432232314}"
 expect = { rejected = "BAD_CREDENTIAL" }
 
 [[auth.cases]]
-# 301 s old is refused
+# 301 s in the future is refused
 method = "POST"
 path = "/v1/webhooks/inbound"
 query = ""
