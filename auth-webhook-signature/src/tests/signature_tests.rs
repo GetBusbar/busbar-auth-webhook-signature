@@ -233,9 +233,10 @@ fn a_twilio_form_body_over_the_pair_cap_is_refused_and_one_at_it_is_built() {
             .collect::<Vec<_>>()
             .join("&&")
     };
-    let at_cap = body(MAX_FORM_PAIRS);
+    assert_eq!(MAX_FORM_PAIRS, 1024);
+    let at_cap = body(1024);
     let params = form_params(at_cap.as_bytes()).expect("a form body");
-    assert_eq!(params.len(), MAX_FORM_PAIRS);
+    assert_eq!(params.len(), 1024);
     assert_eq!(
         twilio(&url(), Some(at_cap.as_bytes())),
         Ok(twilio_signed_string(
@@ -243,7 +244,7 @@ fn a_twilio_form_body_over_the_pair_cap_is_refused_and_one_at_it_is_built() {
             &params
         ))
     );
-    let over = body(MAX_FORM_PAIRS + 1);
+    let over = body(1025);
     assert_eq!(
         twilio(&url(), Some(over.as_bytes())),
         Err("too-many-form-pairs")
@@ -357,7 +358,7 @@ fn standard_webhooks_identifier_grammar() {
     for id in [&b"msg_42"[..], b"\xff"] {
         assert!(message(id).validate_metadata(42, 0).is_ok(), "{id:?}");
     }
-    for id in [&b""[..], b"."] {
+    for id in [&b""[..], b".", b"msg.1", b".msg", b"msg."] {
         assert!(
             matches!(
                 message(id).validate_metadata(42, 0),
@@ -406,6 +407,7 @@ fn standard_webhooks_metadata_reason_words() {
     assert_eq!(metadata_reason(b"", b"1000", 5000), Some("stale"));
     assert_eq!(metadata_reason(b"a.b", b"1000", 0), Some("stale"));
     assert_eq!(metadata_reason(b"", b"1000", 1000), Some("bad-id"));
+    assert_eq!(metadata_reason(b"a.b", b"1000", 1000), Some("bad-id"));
 }
 
 /// A scratch is kept for the next call only while its two byte buffers stay within [`Scratch::KEEP`]:
