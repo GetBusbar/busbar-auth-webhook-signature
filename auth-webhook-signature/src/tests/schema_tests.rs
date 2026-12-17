@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The embedded schema's own statements agree with the parser's constants. Which settings the schema
-//! and the parser accept or refuse is judged by core against the built image: `[[open]]` cases in
-//! `testing/conformance/cases.toml`.
+//! The embedded schema's own statements agree with the parser's constants and rules. The `[[open]]`
+//! cases in `testing/conformance/cases.toml` judge the parser only: core runs no JSON Schema validator
+//! over the settings, and no validator is a dependency here, so the schema is checked structurally.
 
 use sonic_rs::{JsonValueTrait, Value};
 
@@ -94,12 +94,16 @@ fn twilio_origin_schema_pattern_matches_parser_bracket_rules() {
     let pattern = schema["allOf"][0]["then"]["properties"]["origin"]["pattern"]
         .as_str()
         .expect("twilio origin pattern");
-    let (_, authority_pattern) = pattern
+    let (scheme_pattern, authority_pattern) = pattern
         .split_once("://")
         .expect("origin pattern separates scheme and authority");
+    // The scheme starts with a letter, as `config::parts` requires.
+    assert_eq!(scheme_pattern, "^[A-Za-z][A-Za-z0-9+.-]*");
+    assert!(config::parts("1://host").is_none() && config::parts("a1+.-://host").is_some());
     let classes = negated_classes(authority_pattern);
-    assert!(
-        classes.len() >= 3,
+    assert_eq!(
+        classes.len(),
+        3,
         "expected userinfo, bracketed-host, and unbracketed-host classes: {classes:?}"
     );
     for class in &classes {
@@ -108,11 +112,15 @@ fn twilio_origin_schema_pattern_matches_parser_bracket_rules() {
             "authority class {class} must exclude both `[` and `]` to match config::parts"
         );
     }
+    // The bracketed-host class is the one right after the literal `\[`, so `https://[user@host]` is refused.
+    let at = authority_pattern
+        .find(r"\[[^")
+        .expect("a bracketed-host alternative");
+    let bracketed = negated_classes(&authority_pattern[at + 2..])[0];
     assert!(
-        classes
-            .iter()
-            .any(|class| class.contains('@') && class.contains(r"\[") && class.contains(r"\]")),
-        "bracketed host class must exclude `@`, `[`, and `]`: {classes:?}"
+        bracketed.contains('@'),
+        "bracketed host class must exclude `@`: {bracketed}"
     );
+    assert!(config::parts("https://[user@host]").is_none());
     assert!(config::parts("https://hooks]").is_none());
 }

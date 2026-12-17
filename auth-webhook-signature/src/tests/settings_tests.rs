@@ -500,6 +500,8 @@ fn twilio_origin_parts_rejects_unmatched_brackets_and_malformed_origins() {
         "https://[::1",
         "https://[]",
         "://host",
+        "1://host",
+        "+://host",
         "ht tp://host",
         "no-scheme",
         "https://",
