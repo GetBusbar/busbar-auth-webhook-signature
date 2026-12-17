@@ -268,13 +268,41 @@ fn decode_form(body: &[u8], scratch: &mut Scratch) -> Result<(), &'static str> {
             end: end as u32,
         });
     }
-    let mut ordered = std::collections::BTreeMap::new();
-    for &span in spans.iter() {
-        ordered.entry(param(decoded, span)).or_insert(span);
-    }
-    spans.clear();
-    spans.extend(ordered.into_values());
+    let decoded: &[u8] = decoded;
+    order_params(decoded, spans);
+    spans.dedup_by(|a, b| param(decoded, *a) == param(decoded, *b));
     Ok(())
+}
+
+/// Order `spans` by name and then by value, in place (a heap sort), so nothing is allocated per
+/// call. Equal pairs are byte-identical and [`decode_form`] keeps one of them, so their relative
+/// order never reaches the signed message.
+fn order_params(decoded: &[u8], spans: &mut [Span]) {
+    /// Restore the max-heap order of `spans[..end]` below `root`.
+    fn sift_down(decoded: &[u8], spans: &mut [Span], mut root: usize, end: usize) {
+        loop {
+            let mut child = 2 * root + 1;
+            if child >= end {
+                return;
+            }
+            if child + 1 < end && param(decoded, spans[child]) < param(decoded, spans[child + 1]) {
+                child += 1;
+            }
+            if param(decoded, spans[root]) >= param(decoded, spans[child]) {
+                return;
+            }
+            spans.swap(root, child);
+            root = child;
+        }
+    }
+    let len = spans.len();
+    for root in (0..len / 2).rev() {
+        sift_down(decoded, spans, root, len);
+    }
+    for end in (1..len).rev() {
+        spans.swap(0, end);
+        sift_down(decoded, spans, 0, end);
+    }
 }
 
 /// Build the Twilio signed message after `room` bytes left for the origin: the path, optional

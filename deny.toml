@@ -243,4 +243,8 @@ allow-git = [
     # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 deny.toml: the engine (busbar-plugin-sdk) and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
     "https://github.com/GetBusbar/busbar.git",
     # END RENDERED by `busbar-release plugin heal`
+    # This repository's own: the sonic-rs fork of Cargo.toml's hand-kept [patch.crates-io] row
+    # (SERDE-NUMBERS r17; the exact revision is in Cargo.toml and Cargo.lock). Heal renders no
+    # patch row here, so it does not render this source either.
+    "https://github.com/MattJackson/sonic-rs",
 ]
