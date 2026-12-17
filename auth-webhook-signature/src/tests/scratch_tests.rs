@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
+use busbar_plugin_sdk::host::{Digest, Hash};
+
 use super::*;
+use crate::signature::Refused;
 
 fn verifier() -> WebhookSignature {
     WebhookSignature::twilio_scratch_verifier()
