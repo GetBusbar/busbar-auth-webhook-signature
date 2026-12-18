@@ -26,8 +26,12 @@ secret=$(sed -n 's/^const SECRET = "\([^"]*\)";$/\1/p' "$fixture")
 message_id=$(sed -n 's/^const MSG_ID = "\([^"]*\)";$/\1/p' "$fixture")
 payload=$(sed -n "s/^const PAYLOAD = '\(.*\)';$/\1/p" "$fixture")
 timestamp=$(sed -n 's/^const FIXED_TIMESTAMP = new Date(\([0-9][0-9]*\) \* 1000);$/\1/p' "$fixture")
-signature=$(sed -n 's/^ *"\(v1,[A-Za-z0-9+/=]*\)",$/\1/p' "$fixture" | sed -n '1p')
-test -n "$secret" && test -n "$message_id" && test -n "$payload" && test -n "$timestamp" && test -n "$signature"
+signature=$(sed -n 's/^ *"\(v1,[A-Za-z0-9+/=]\{1,\}\)",$/\1/p' "$fixture" | sed -n '1p')
+: "${secret:?missing fixture secret}"
+: "${message_id:?missing fixture message ID}"
+: "${payload:?missing fixture payload}"
+: "${timestamp:?missing fixture timestamp}"
+: "${signature:?missing fixture signature}"
 
 # Independently reproduce upstream's known answer before interpreting the verifier result.
 key=$(printf '%s' "${secret#whsec_}" | openssl base64 -d -A | od -An -v -tx1 | tr -d ' \n')
@@ -89,29 +93,37 @@ subject_rc=0
 negative_rc=0
 "$runner" --image "$image" --kind auth --cases "$out/negative.toml" --out "$out/negative" || negative_rc=$?
 
-# Admission is a runner prerequisite. Count only the actual verifier cases in the runner report.
+# The runner numbers suites from zero. Consume each expected ID exactly once, in any order.
 count_cases() {
-    awk '
+    awk -v expected="$2" '
+        BEGIN {
+            for (i = 0; i < expected; i++) pending["suite." i] = 1
+        }
+        /^[[:space:]]/ { next } # Indented lines are case details.
         /^PASS[[:space:]]+admit[[:space:]]/ { admitted = 1 }
-        $2 ~ /^suite\.[0-9]+$/ {
+        {
+            id = ($1 == "NOT" && $2 == "RUN") ? $3 : $2
+            if (id !~ /^suite\./) next
+            if (!(id in pending)) invalid = 1
+            delete pending[id]
             total++
             if ($1 == "PASS") passed++
             if ($1 == "FAIL") failed++
         }
         END {
-            if (admitted != 1) exit 1
+            if (!admitted || invalid || total != expected) exit 1
             printf "%d %d %d\n", total, passed, failed
         }
     ' "$1"
 }
 
 negative=not-red
-if [ "$negative_rc" -eq 1 ] && [ "$(count_cases "$out/negative/report.txt")" = '1 0 1' ] &&
+if [ "$negative_rc" -eq 1 ] && [ "$(count_cases "$out/negative/report.txt" 1)" = '1 0 1' ] &&
     grep -q ', got rejected (code ' "$out/negative/report.txt"; then
     negative=graded-red
 fi
 
-counts=$(count_cases "$out/subject/report.txt") || counts='0 0 0'
+counts=$(count_cases "$out/subject/report.txt" 3) || counts='0 0 0'
 read -r total passed failed <<EOF_COUNTS
 $counts
 EOF_COUNTS

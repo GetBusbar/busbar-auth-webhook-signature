@@ -17,19 +17,22 @@
 //! `D_CARRIER` `x-twilio-signature` and `webhook-signature` (the headers its credential rides in),
 //! `FB_NEEDS_BODY` (both signatures cover the body), `D_BODY_MAX` (the most body bytes a signature
 //! covers, one MiB), `D_SECRET_PATH` `/signing_secret`, and
-//! the settings schema. An instance answers `NOT_MINE` when its variant's header is absent, so a
-//! `twilio` and a `standard-webhooks` instance in one chain are not ambiguous. A verified
-//! `standard-webhooks` request additionally answers `STRIP` for `webhook-id` and `webhook-timestamp`, the
-//! two lines of its signature core does not strip by declaration.
+//! the settings schema. A `twilio` instance answers `NOT_MINE` when `x-twilio-signature` is absent.
+//! A `standard-webhooks` instance answers `NOT_MINE` only when `webhook-id`, `webhook-timestamp`
+//! and `webhook-signature` are all absent. A partial set returns `BAD_CREDENTIAL` (`partial-headers`).
+//! A verified `standard-webhooks` request additionally answers `STRIP` for `webhook-id` and
+//! `webhook-timestamp`, the two lines of its signature core does not strip by declaration.
 //!
 //! ## The signing secret is a reference
 //!
-//! The signing secret is the settings' `signing_secret`: a secret reference core bound to
-//! `{"$secret": n}`, resolved by `need::secret` in `open`. Older settings that hold the secret itself
-//! there (a literal string, which core leaves in place only on an unstamped boot) are migrated, never
-//! refused: `open` uses the literal and answers the settings with `CORE_CFG(LIFT)`, so core moves it to
-//! a secret file and writes the reference in its place (IF §47). A reload is a new `open`: a rotated
-//! secret is a new instance holding the new key alone, so the old secret stops verifying at the swap.
+//! A stamped 1.6.0 config requires a `signing_secret` reference. Core binds it to `{"$secret": n}`
+//! and `open` resolves it with `need::secret`. The 1.6.0 loader refuses unstamped files before any
+//! plugin opens. Use `busbar-migrate` to convert older 1.x configs.
+//!
+//! When a conversion host supplies a valid literal, the plugin uses it and returns the settings
+//! with `CORE_CFG(LIFT)` so core can move the secret to a file and replace it with a reference
+//! (IF §47). Invalid literals are refused. A reload opens a new instance holding only the new key,
+//! so the old secret stops verifying at the swap.
 //!
 //! The MACs and digests are the host's (`HostExt`); the crate holds no `unsafe`.
 #![forbid(unsafe_code)]

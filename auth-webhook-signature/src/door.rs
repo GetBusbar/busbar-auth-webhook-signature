@@ -132,6 +132,15 @@ pub(crate) fn twilio_replay(digest: &[u8]) -> Replay {
     }
 }
 
+/// Request fields read when verifying a `twilio` signature.
+pub(crate) struct TwilioInput<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: &'a str,
+    pub body: &'a [u8],
+    pub presented: &'a [u8],
+}
+
 /// A replay claim a verified attempt asks the kernel for.
 pub(crate) struct Replay {
     pub(crate) key: ReplayKey,
@@ -211,7 +220,7 @@ impl WebhookSignature {
     /// timestamp and signature (Standard Webhooks spec), so it is a new attempt and is admitted. The
     /// timestamp is the parsed decimal value and leads the key: digits only, so the first `/` after
     /// it ends it, and no id can make two attempts one key.
-    fn standard_webhooks(
+    pub(crate) fn standard_webhooks(
         &self,
         h: &impl HostExt,
         message: &signature::Message<'_>,
@@ -247,12 +256,33 @@ impl WebhookSignature {
         presented: &[u8],
         out: &mut Digest,
     ) -> Result<(), Refused> {
-        let (method, body) = (req.method, req.body);
-        let query = req.query.as_bytes();
+        self.twilio_verify_parts(
+            h,
+            &TwilioInput {
+                method: req.method,
+                path: req.path,
+                query: req.query,
+                body: req.body,
+                presented,
+            },
+            out,
+        )
+    }
+
+    /// Verify a `twilio` request from its borrowed parts.
+    pub(crate) fn twilio_verify_parts(
+        &self,
+        h: &impl HostExt,
+        input: &TwilioInput<'_>,
+        out: &mut Digest,
+    ) -> Result<(), Refused> {
+        let (method, body) = (input.method, input.body);
+        let query = input.query.as_bytes();
         let url = signature::Url {
             origin: self.origin.as_bytes(),
-            path: req.path.as_bytes(),
-            // The host cannot tell a bare `?` from no query; both sign without it (README `origin`).
+            path: input.path.as_bytes(),
+            // `Request.query` is a `&str` without a query-present flag, so a bare trailing `?`
+            // cannot be distinguished from no query and always rebuilds without `?`.
             query: (!query.is_empty()).then_some(query),
         };
         let form = if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
@@ -279,7 +309,10 @@ impl WebhookSignature {
                 &self.key,
                 &url,
                 alt_origin,
-                &signature::Sent { form, presented },
+                &signature::Sent {
+                    form,
+                    presented: input.presented,
+                },
                 scratch,
                 out,
             )
