@@ -766,6 +766,14 @@ fn standard_webhooks_verify_rejects_missing_v1_without_calling_host_crypto() {
 }
 
 #[test]
+fn wipe_bytes_zeroes_every_byte() {
+    let mut bytes = *b"secret value";
+    wipe_bytes(&mut bytes);
+    assert_eq!(bytes, [0; 12]);
+    wipe_bytes(&mut []);
+}
+
+#[test]
 fn scratch_wipe_clears_all_buffers_and_spans() {
     let mut scratch = Scratch::default();
     decode_form(b"b=2&a=secret+value", &mut scratch).expect("a form body");
@@ -776,6 +784,16 @@ fn scratch_wipe_clears_all_buffers_and_spans() {
 
     let message_cap = scratch.message.capacity();
     let decoded_cap = scratch.decoded.capacity();
+    // The zeroing half overwrites every written byte before anything is truncated.
+    let (message_len, decoded_len) = (scratch.message.len(), scratch.decoded.len());
+    scratch.zero();
+    assert_eq!(scratch.message.len(), message_len);
+    assert_eq!(scratch.decoded.len(), decoded_len);
+    assert!(scratch
+        .message
+        .iter()
+        .chain(&scratch.decoded)
+        .all(|b| *b == 0));
     scratch.wipe();
 
     assert!(scratch.message.is_empty());

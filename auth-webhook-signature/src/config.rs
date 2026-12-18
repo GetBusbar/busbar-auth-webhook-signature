@@ -18,7 +18,11 @@ pub(crate) struct Origin<'a> {
 /// its only `:`, and an explicit port is digits.
 pub(crate) fn parts(origin: &str) -> Option<Origin<'_>> {
     let (scheme, authority) = origin.split_once("://")?;
-    let scheme_is_valid = !scheme.is_empty()
+    // RFC 3986 scheme: a letter, then letters, digits, `+`, `-` or `.`.
+    let scheme_is_valid = scheme
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic())
         && scheme
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));

@@ -89,8 +89,9 @@ The default subject is shared by every instance of the same variant. Set an expl
 identities.
 
 **`origin`.** The signed URL is this origin followed by the received path and query, byte for byte;
-the authority is never normalized. A signature over the same URL with the scheme's default port
-added or removed (`:443` for `https`/`wss`, `:80` for `http`/`ws`) also verifies, as Twilio's
+the authority is never normalized. The host passes an empty query the same as no query, so a callback
+URL ending in a bare `?` never verifies: configure Twilio without the trailing `?`. A signature over
+the same URL with the scheme's default port added or removed (`:443` for `https`/`wss`, `:80` for `http`/`ws`) also verifies, as Twilio's
 reference validators accept. Configure the origin explicitly so verification uses Twilio's signing
 origin even when a front proxy forwards a different authority. For a Media Stream, use the scheme
 and host of the `<Stream url>`. For HTTP or HTTPS Voice and SMS callbacks, omit any username and
@@ -178,8 +179,9 @@ admitted request is refused, and after the window it is stale anyway.
 
 The key is not the `webhook-id` alone: per the Standard Webhooks spec a sender's retry keeps the
 `webhook-id` but carries a new `webhook-timestamp` and a new signature, so a legitimate retry inside
-the tolerance window is a new attempt and is accepted. A receiver that must process each event once
-deduplicates on the `webhook-id` itself, as the spec's idempotency guidance says.
+the tolerance window is a new attempt and is accepted. A verified identity strips `webhook-id` (see
+above), so the upstream never receives it: a receiver that must process each event once deduplicates
+on an event identifier inside the signed payload instead.
 
 This guarantee depends on a consistent effective tolerance across reloads and on all nodes sharing
 the provider's claims. Increasing the tolerance can extend acceptance beyond the expiry of claims
@@ -261,14 +263,16 @@ logic, and `busbar-auth-webhook-signature-plugin` (`auth-webhook-signature-plugi
 the `dropped-in` feature.
 
 ```bash
-cargo build --release -p busbar-auth-webhook-signature-plugin --features dropped-in
-cargo test --workspace --locked
+cargo build --release --locked -p busbar-auth-webhook-signature-plugin --lib --features dropped-in
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_webhook_signature_plugin.so" cargo test --release --workspace --locked
 ```
 
 `auth-webhook-signature/src/tests/` holds the settings, schema, signature, replay-key, refusal and
-scratch unit tests; `auth-webhook-signature-plugin/tests/` drives the built image through its real
-entries against a recorded wire golden. `testing/conformance/cases.toml` holds the `open` and `auth`
-conformance cases, with signatures computed independently of the code under test.
+scratch unit tests; `auth-webhook-signature-plugin/tests/` drives the linked image through its real
+entries against a recorded wire golden and checks that the packaged library (`BUSBAR_PLUGIN_CDYLIB`)
+carries this image's stamp. `testing/conformance/cases.toml` holds the `open` and `auth`
+conformance cases, run against the packaged library, with signatures computed independently of the
+code under test.
 `testing/conformance/standard-webhooks.sh` checks the published Standard Webhooks v1 known-answer
 vector, fetched at a pinned upstream commit and digest, plus tampered-payload and expired-timestamp
 negatives.

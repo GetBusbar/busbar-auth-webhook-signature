@@ -252,6 +252,7 @@ impl WebhookSignature {
         let url = signature::Url {
             origin: self.origin.as_bytes(),
             path: req.path.as_bytes(),
+            // The host cannot tell a bare `?` from no query; both sign without it (README `origin`).
             query: (!query.is_empty()).then_some(query),
         };
         let form = if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {

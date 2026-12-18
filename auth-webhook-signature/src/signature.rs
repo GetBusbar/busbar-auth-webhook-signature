@@ -46,7 +46,8 @@ pub(crate) struct Url<'a> {
     pub origin: &'a [u8],
     /// The path, raw as received.
     pub path: &'a [u8],
-    /// The query without `?`; `None` = the request had none.
+    /// The query without `?`; `None` = the request had none. The door passes an empty query as
+    /// `None` (the host's query is a plain string), so a URL signed with a bare `?` never matches.
     pub query: Option<&'a [u8]>,
 }
 
@@ -137,11 +138,16 @@ impl Scratch {
     /// duplicate form pairs in [`decode_form`]) are wiped before truncation, so nothing past `len`
     /// holds request data.
     pub(crate) fn wipe(&mut self) {
-        wipe_bytes(&mut self.message);
+        self.zero();
         self.message.clear();
-        wipe_bytes(&mut self.decoded);
         self.decoded.clear();
         self.spans.clear();
+    }
+
+    /// Zero the written bytes of both byte buffers, keeping their lengths (the first half of [`Self::wipe`]).
+    fn zero(&mut self) {
+        wipe_bytes(&mut self.message);
+        wipe_bytes(&mut self.decoded);
     }
 }
 

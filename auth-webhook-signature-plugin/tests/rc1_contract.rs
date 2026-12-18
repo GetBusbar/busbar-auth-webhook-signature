@@ -9,7 +9,7 @@
 
 mod golden;
 
-use golden::{fixed, AuthCall};
+use golden::{fixed, AuthCall, CRYPTO_FAIL};
 
 const NOW: u64 = 1_700_000_000;
 const ID_SUBJECT: u16 = 0x0050;
@@ -303,4 +303,67 @@ fn twilio_refuses_methods_other_than_get_head_and_post() {
             "{refused} must report unsupported-method"
         );
     }
+}
+
+/// A `bodySHA256` POST whose body digest the host fails to compute is the host's crypto error, like a failed
+/// MAC, never `body-digest-mismatch` and never an identity. The stand-in fails on the body alone: the signature
+/// covers only the URL, so the MAC over it succeeds.
+#[test]
+fn twilio_body_digest_crypto_failure_is_the_hosts_error() {
+    let query = format!("bodySHA256={}", "0".repeat(64));
+    let msg = format!("https://hooks.example/hook?{query}");
+    let sig = b64(&fixed(20, &[b"tok", msg.as_bytes()]));
+    let headers: [(&str, &[u8]); 1] = [("x-twilio-signature", &sig)];
+    let failing = [br#"{"x":""#.as_slice(), CRYPTO_FAIL, br#""}"#].concat();
+    let crypto_path = format!("/{}", String::from_utf8_lossy(CRYPTO_FAIL));
+    let calls = [
+        AuthCall::Verify {
+            method: "POST",
+            path: "/hook",
+            query: &query,
+            authority: "edge.example",
+            headers: &headers,
+            body: &failing,
+            issued: b"",
+            flags: 0,
+            now_s: NOW,
+        },
+        AuthCall::Verify {
+            method: "GET",
+            path: &crypto_path,
+            query: "",
+            authority: "edge.example",
+            headers: &headers,
+            body: b"",
+            issued: b"",
+            flags: 0,
+            now_s: NOW,
+        },
+        AuthCall::Verify {
+            method: "POST",
+            path: "/hook",
+            query: &query,
+            authority: "edge.example",
+            headers: &headers,
+            body: br#"{"x":1}"#,
+            issued: b"",
+            flags: 0,
+            now_s: NOW,
+        },
+    ];
+    let wire = golden::auth(
+        &busbar_auth_webhook_signature::PLUGIN,
+        TWILIO,
+        &calls,
+        |_| Vec::new(),
+    );
+    let (digest_failed, bytes) = line(&wire, "verify.0");
+    let (mac_failed, _) = line(&wire, "verify.1");
+    let (mismatch, mismatch_bytes) = line(&wire, "verify.2");
+    assert!(contains(&mismatch_bytes, b"body-digest-mismatch"));
+    assert_ne!(digest_failed, 0, "a failed digest is never admitted");
+    assert_eq!(digest_failed, mac_failed, "the host's crypto error class");
+    assert_ne!(digest_failed, mismatch, "not a judged mismatch");
+    assert!(!contains(&bytes, b"body-digest-mismatch"));
+    assert!(frames(&bytes).iter().all(|(tag, _)| *tag != ID_SUBJECT));
 }
