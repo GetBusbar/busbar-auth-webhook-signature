@@ -766,41 +766,54 @@ fn standard_webhooks_verify_rejects_missing_v1_without_calling_host_crypto() {
 }
 
 #[test]
-fn wipe_bytes_zeroes_every_byte() {
-    let mut bytes = *b"secret value";
-    wipe_bytes(&mut bytes);
-    assert_eq!(bytes, [0; 12]);
-    wipe_bytes(&mut []);
-}
-
-#[test]
 fn scratch_wipe_clears_all_buffers_and_spans() {
     let mut scratch = Scratch::default();
     decode_form(b"b=2&a=secret+value", &mut scratch).expect("a form body");
     let _ = twilio_message(ORIGIN.len(), &url(), &mut scratch);
-    assert!(!scratch.message.is_empty());
-    assert!(!scratch.decoded.is_empty());
+    let message_len = scratch.message.len();
+    let decoded_len = scratch.decoded.len();
+    assert!(message_len > 0);
+    assert!(decoded_len > 0);
     assert!(!scratch.spans.is_empty());
 
     let message_cap = scratch.message.capacity();
     let decoded_cap = scratch.decoded.capacity();
-    // The zeroing half overwrites every written byte before anything is truncated.
-    let (message_len, decoded_len) = (scratch.message.len(), scratch.decoded.len());
-    scratch.zero();
+    scratch.zero_buffers();
+
     assert_eq!(scratch.message.len(), message_len);
     assert_eq!(scratch.decoded.len(), decoded_len);
-    assert!(scratch
-        .message
-        .iter()
-        .chain(&scratch.decoded)
-        .all(|b| *b == 0));
-    scratch.wipe();
+    assert!(scratch.message.iter().all(|&b| b == 0));
+    assert!(scratch.decoded.iter().all(|&b| b == 0));
 
+    scratch.clear_buffers();
     assert!(scratch.message.is_empty());
     assert!(scratch.decoded.is_empty());
     assert!(scratch.spans.is_empty());
     assert_eq!(scratch.message.capacity(), message_cap);
     assert_eq!(scratch.decoded.capacity(), decoded_cap);
+
+    decode_form(b"b=2&a=secret+value", &mut scratch).expect("a form body");
+    let _ = twilio_message(ORIGIN.len(), &url(), &mut scratch);
+    scratch.wipe();
+    assert!(scratch.message.is_empty());
+    assert!(scratch.decoded.is_empty());
+    assert!(scratch.spans.is_empty());
+    assert_eq!(scratch.message.capacity(), message_cap);
+    assert_eq!(scratch.decoded.capacity(), decoded_cap);
+}
+
+#[test]
+fn wipe_bytes_zeroes_every_byte_and_accepts_empty_slice() {
+    let mut empty: [u8; 0] = [];
+    wipe_bytes(&mut empty);
+
+    let mut buf = b"secret-form-data".to_vec();
+    wipe_bytes(&mut buf);
+    assert_eq!(buf, vec![0u8; b"secret-form-data".len()]);
+
+    let mut bordered = b"keep-wipe-keep".to_vec();
+    wipe_bytes(&mut bordered[5..9]);
+    assert_eq!(&bordered, b"keep-\0\0\0\0-keep");
 }
 
 #[test]
