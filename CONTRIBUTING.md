@@ -12,8 +12,11 @@ Thanks for your interest in improving `busbar-auth-webhook-signature`.
 
 ## Layout
 
-Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `auth-webhook-signature/` holds the plugin's logic and `auth-webhook-signature-plugin/` is the thin `cdylib` that packages it as a droppable `kind: auth` plugin. busbar itself is a git dependency
-pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
+Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `auth-webhook-signature/` holds the plugin's logic and `auth-webhook-signature-plugin/` is the thin `cdylib` that packages it as a droppable `kind: auth` plugin.
+
+`.busbar-ref` selects the busbar Git reference (currently the `engine-green` tag). For locked
+builds, the exact SDK commit is the SHA after `#` in the `busbar-plugin-sdk` source in `Cargo.lock`.
+The CI, release, dependency and lint configuration
 are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
 `template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
 and busbar's dependency policy (`fleet/deps.toml` and the root `[workspace.dependencies]`
@@ -21,7 +24,7 @@ at the pin); change them there, not here.
 
 ## This repo tests itself against busbar
 
-Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
+Internal CI tests against the SDK commit recorded in `Cargo.lock`. It runs formatting,
 strict Clippy, dependency checks and this repository's ordinary Rust tests. The Rust wire golden
 and contract tests drive the linked image through its real entries. CI exports the absolute
 library path as `BUSBAR_PLUGIN_CDYLIB`: `auth-webhook-signature-plugin/tests/packaged_image.rs`

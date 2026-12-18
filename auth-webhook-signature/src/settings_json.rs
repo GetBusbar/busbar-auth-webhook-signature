@@ -153,9 +153,9 @@ fn tolerance(token: &str) -> Result<u64, &'static str> {
     }
 }
 
-/// `signing_secret`: a bound reference (an object of exactly one member, `$secret`, holding a `u64`
-/// token, its range [`crate::Settings::parse`]'s), or a string, the 1.x literal core leaves in place
-/// on an unstamped boot (IF §12.7 `bind_any`), copied into wiping memory. Any other value is refused.
+/// Read a bound `signing_secret` reference (an object with a single `$secret` member holding a
+/// `u64`) or copy a conversion host's 1.x literal into wiping memory. [`crate::Settings::parse`]
+/// checks the handle range or validates the literal before migration. Other values are refused.
 fn secret_of(value: &LazyValue<'_>) -> Result<Secret, &'static str> {
     match value.get_type() {
         JsonType::Object => bound(value.as_raw_str()),

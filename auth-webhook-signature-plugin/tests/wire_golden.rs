@@ -79,6 +79,11 @@ fn twilio(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
     // One pair more than MAX_FORM_PAIRS (1024).
     let pairs = b"a=1&".repeat(1025);
     let crypto_path = format!("/{}", String::from_utf8_lossy(CRYPTO_FAIL));
+    // bodySHA256: host SHA-256 failure propagates the crypto error rather than body-digest-mismatch.
+    let crypto_body = [br#"{""#.as_slice(), CRYPTO_FAIL, br#"":1}"#].concat();
+    let crypto_body_digest = format!("bodySHA256={}", hex(&fixed(32, &[b"", &crypto_body])));
+    let crypto_body_sig =
+        sig(format!("https://hooks.example/hook?{crypto_body_digest}").as_bytes());
     let calls = [
         call!("GET", &[("x-twilio-signature", &get)], b""),
         call!("get", &[("X-Twilio-Signature", &get)], b""),
@@ -99,6 +104,7 @@ fn twilio(settings: &[u8], answer: impl FnMut(&[u8]) -> Vec<u8>) -> String {
         call!(at "/hook", &stale_digest; "POST", &[("x-twilio-signature", &stale_sig)], json),
         call!("POST", &[("x-twilio-signature", &post)], &pairs),
         call!(at &crypto_path, ""; "GET", &[("x-twilio-signature", &get)], b""),
+        call!(at "/hook", &crypto_body_digest; "POST", &[("x-twilio-signature", &crypto_body_sig)], &crypto_body),
     ];
     golden::auth(
         &busbar_auth_webhook_signature::PLUGIN,

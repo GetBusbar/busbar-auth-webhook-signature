@@ -46,8 +46,11 @@ pub(crate) struct Url<'a> {
     pub origin: &'a [u8],
     /// The path, raw as received.
     pub path: &'a [u8],
-    /// The query without `?`; `None` = the request had none. The door passes an empty query as
-    /// `None` (the host's query is a plain string), so a URL signed with a bare `?` never matches.
+    /// The query without `?`; `None` = the request had none.
+    ///
+    /// Because `Request.query` is a plain `&str` with no query-present flag, a bare trailing `?`
+    /// cannot be distinguished from no query and maps to `None` (no `?` in the signed URL), so
+    /// Twilio callback URLs ending in a bare `?` are unsupported.
     pub query: Option<&'a [u8]>,
 }
 
@@ -134,20 +137,25 @@ impl Scratch {
         self.message.capacity().max(self.decoded.capacity()) <= Self::KEEP
     }
 
-    /// Zero the written bytes of both byte buffers and empty the set. Discarded bytes (such as
-    /// duplicate form pairs in [`decode_form`]) are wiped before truncation, so nothing past `len`
-    /// holds request data.
-    pub(crate) fn wipe(&mut self) {
-        self.zero();
+    /// Overwrite the written bytes of both byte buffers with zeros without truncating them.
+    fn zero_buffers(&mut self) {
+        wipe_bytes(&mut self.message);
+        wipe_bytes(&mut self.decoded);
+    }
+
+    /// Empty all buffers without releasing their retained capacity.
+    fn clear_buffers(&mut self) {
         self.message.clear();
         self.decoded.clear();
         self.spans.clear();
     }
 
-    /// Zero the written bytes of both byte buffers, keeping their lengths (the first half of [`Self::wipe`]).
-    fn zero(&mut self) {
-        wipe_bytes(&mut self.message);
-        wipe_bytes(&mut self.decoded);
+    /// Zero the written bytes of both byte buffers and empty the set. Discarded bytes (such as
+    /// duplicate form pairs in [`decode_form`]) are wiped before truncation, so nothing past `len`
+    /// holds request data.
+    pub(crate) fn wipe(&mut self) {
+        self.zero_buffers();
+        self.clear_buffers();
     }
 }
 
@@ -280,9 +288,11 @@ fn decode_form(body: &[u8], scratch: &mut Scratch) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Order `spans` by name and then by value, in place (a heap sort), so nothing is allocated per
-/// call. Equal pairs are byte-identical and [`decode_form`] keeps one of them, so their relative
-/// order never reaches the signed message.
+/// Exception to the fleet's request-path sorting ban for Twilio form signatures only. Senders
+/// can submit fields in any order, but the signed bytes require decoded name then value order.
+/// [`decode_form`] caps the input at [`MAX_FORM_PAIRS`] before decoding. The in-place heap sort
+/// uses O(n log n) comparisons and no extra allocation. Equal pairs are byte-identical and
+/// deduplicated before signing, so their relative order cannot change the signed message.
 fn order_params(decoded: &[u8], spans: &mut [Span]) {
     /// Restore the max-heap order of `spans[..end]` below `root`.
     fn sift_down(decoded: &[u8], spans: &mut [Span], mut root: usize, end: usize) {

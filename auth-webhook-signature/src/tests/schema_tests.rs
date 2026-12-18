@@ -112,15 +112,17 @@ fn twilio_origin_schema_pattern_matches_parser_bracket_rules() {
             "authority class {class} must exclude both `[` and `]` to match config::parts"
         );
     }
-    // The bracketed-host class is the one right after the literal `\[`, so `https://[user@host]` is refused.
-    let at = authority_pattern
-        .find(r"\[[^")
-        .expect("a bracketed-host alternative");
-    let bracketed = negated_classes(&authority_pattern[at + 2..])[0];
+    let bracketed_host = classes[1];
     assert!(
-        bracketed.contains('@'),
-        "bracketed host class must exclude `@`: {bracketed}"
+        authority_pattern.contains(&format!(r"\[{bracketed_host}+\]")),
+        "classes[1] must be the bracketed-host class: {authority_pattern}"
     );
-    assert!(config::parts("https://[user@host]").is_none());
+    assert!(
+        bracketed_host.contains('@')
+            && bracketed_host.contains(r"\[")
+            && bracketed_host.contains(r"\]"),
+        "bracketed host class must exclude `@`, `[`, and `]`: {bracketed_host}"
+    );
     assert!(config::parts("https://hooks]").is_none());
+    assert!(config::parts("https://[user@host]").is_none());
 }

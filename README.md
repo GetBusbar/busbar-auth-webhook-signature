@@ -89,9 +89,11 @@ The default subject is shared by every instance of the same variant. Set an expl
 identities.
 
 **`origin`.** The signed URL is this origin followed by the received path and query, byte for byte;
-the authority is never normalized. The host passes an empty query the same as no query, so a callback
-URL ending in a bare `?` never verifies: configure Twilio without the trailing `?`. A signature over
-the same URL with the scheme's default port added or removed (`:443` for `https`/`wss`, `:80` for `http`/`ws`) also verifies, as Twilio's
+the authority is never normalized. Because the SDK's `Request.query` is a plain `&str` with no
+query-present flag, a bare trailing `?` cannot be distinguished from no query; the plugin always
+rebuilds the URL without `?`, so Twilio callback URLs ending in a bare `?` are unsupported and
+refused. A signature over the same URL with the scheme's default port
+added or removed (`:443` for `https`/`wss`, `:80` for `http`/`ws`) also verifies, as Twilio's
 reference validators accept. Configure the origin explicitly so verification uses Twilio's signing
 origin even when a front proxy forwards a different authority. For a Media Stream, use the scheme
 and host of the `<Stream url>`. For HTTP or HTTPS Voice and SMS callbacks, omit any username and
